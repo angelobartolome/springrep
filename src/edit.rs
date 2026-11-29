@@ -306,7 +306,7 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
         ));
     }
     let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, distance)).collect();
-    let (moved, closed) = tweak::offset_faces_closing(s, &by)?;
+    let (moved, closed, kept) = tweak::offset_faces_traced(s, &by)?;
     // A hole's rim is rounded by the dimple below; any other convex edge beside a face that
     // closed would leave its round missing.
     let closed: Vec<FaceId> = closed
@@ -321,10 +321,35 @@ fn moved_and_rounded(s: &Brep, distance: f64, feature: &str) -> Result<Brep> {
         "an offset whose faces close past a convex edge",
     )?;
     let edges = convex_edges(&moved)?;
+    // The round about a convex edge of the moved faces is the ball of the distance rolled between
+    // them, whose centre runs along the edge before the move: the pipe about that edge, which the
+    // fillet takes exactly where it is told the edge. Where the move kept the solid's topology, a
+    // moved edge is its edge before the move, one for one; a line's and a circle's rounds are
+    // swept in closed form already.
+    let spines: Vec<blend::Spine> = if kept {
+        convex
+            .iter()
+            .filter_map(|&e| {
+                let (was, is) = (s.edge(e), moved.edge(e));
+                let spine = was.curve.as_ref()?;
+                if matches!(spine, Curve::Line(_) | Curve::Circle(_)) {
+                    return None;
+                }
+                Some(blend::Spine {
+                    along: is.curve.clone()?,
+                    along_range: is.range,
+                    spine: spine.clone(),
+                    spine_range: was.range,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut out = if edges.is_empty() {
         moved
     } else {
-        blend::fillet_edges_mitred(&moved, &edges, distance, feature)?
+        blend::fillet_edges_mitred_about(&moved, &edges, distance, &spines, feature)?
     };
     let walls: Vec<FaceId> = s
         .face_ids()

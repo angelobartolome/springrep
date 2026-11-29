@@ -39,7 +39,7 @@ use std::f64::consts::PI;
 use std::rc::Rc;
 
 use self::{
-    domain::{Domain, Trim, UvMap, Where},
+    domain::{Domain, Sampler, Trim, UvMap, Where},
     sew::{OutFace, PieceGeom},
     ssi::Ssi,
 };
@@ -547,6 +547,8 @@ struct Piece {
 
 struct Work<'a> {
     breps: [&'a Brep; 2],
+    /// The polylines and boxes of the trims of the pieces' domains, worked out once.
+    sampler: Sampler,
     pool: Vec<Point3>,
     /// Each pool vertex's tolerance: an input vertex's own, [`tol::LINEAR`] for a meeting, and a
     /// tolerant edge's for a meeting on it, grown where it takes in another.
@@ -852,6 +854,7 @@ impl<'a> Work<'a> {
     fn new(breps: [&'a Brep; 2]) -> Work<'a> {
         let mut w = Work {
             breps,
+            sampler: Sampler::default(),
             pool: Vec::new(),
             vtol: Vec::new(),
             widest: tol::LINEAR,
@@ -1218,7 +1221,7 @@ impl<'a> Work<'a> {
         let mut geoms = self.piece_geoms();
         geoms.extend(poles);
         self.touch_loops(&mut kept, &mut geoms);
-        sew::assemble(kept, &self.pool, &self.vtol, &geoms)
+        sew::assemble_sampled(kept, &self.pool, &self.vtol, &geoms, &self.sampler)
     }
 
     /// Whether the face pairs or edge pairs whose boxes overlap are many enough that meshing both
@@ -2682,7 +2685,7 @@ impl<'a> Work<'a> {
                     .map(|&pi| self.canon[pi])
                     .collect()
             };
-            let regions = arrange::split(
+            let regions = arrange::split_sampled(
                 &face.dom.surface,
                 face.dom.reversed,
                 boundary,
@@ -2690,6 +2693,7 @@ impl<'a> Work<'a> {
                 &vertex_tol,
                 &slit,
                 &|pi| held.contains(&pi),
+                &self.sampler,
             )
             .map_err(|e| self.at_faces(e, &[fi]))?;
             intact.push(match before {
@@ -2722,7 +2726,6 @@ impl<'a> Work<'a> {
             bb
         });
         let mut kept: Vec<OutFace> = Vec::new();
-        let mut kept_doms: Vec<(usize, Domain)> = Vec::new();
         let groups = self.clear_groups();
         let mut group_class: HashMap<usize, Class> = HashMap::new();
         for (fi, pieces) in frags.into_iter().enumerate() {
@@ -2760,14 +2763,42 @@ impl<'a> Work<'a> {
                     kept.push(out);
                     continue;
                 }
-                let dom = Domain::new(face.dom.surface.clone(), face.dom.reversed, loops);
-                let class = if apart {
-                    Class::Out
+                let dom = Domain::sampled(
+                    face.dom.surface.clone(),
+                    face.dom.reversed,
+                    loops,
+                    &self.sampler,
+                );
+                let other = &solids[1 - face.side];
+                // A piece of a face with no coincident partner that one of its cuts decides is
+                // classified by the cut alone, as `classify` would: its interior point is not
+                // read. A piece with no interior point is refused all the same, and whether it has
+                // one is asked first of the trims' normals, whose answer is one step of finding
+                // it (Domain::interior_point takes a point from there where the scan lines find
+                // none), and of the scan lines only where the normals find nothing.
+                let decided = (!self.coincident.iter().any(|&(fa, fb)| fa == fi || fb == fi))
+                    .then(|| self.local_class(fi, &dom))
+                    .flatten();
+                let no_point =
+                    || Error::Numerical("a piece of a face has no interior point".into());
+                if decided.is_some()
+                    && !dom.has_interior_point_from_boundary()
+                    && dom.interior_point().is_none()
+                {
+                    return Err(no_point());
+                }
+                let class = if let Some(inside) = decided {
+                    if inside { Class::In } else { Class::Out }
                 } else {
-                    let other = &solids[1 - face.side];
-                    let uv = dom.interior_point().ok_or_else(|| {
-                        Error::Numerical("a piece of a face has no interior point".into())
-                    })?;
+                    // Ranked once: the first the winding number confirms is the interior point,
+                    // and the rest are confirmed only where it touches the other solid.
+                    let ranked = dom.candidates();
+                    let inside = |c: &Vec2| dom.winding(*c) != 0;
+                    let first = ranked.iter().position(inside);
+                    let uv = first
+                        .map(|i| ranked[i])
+                        .or_else(|| dom.interior_point_from_boundary())
+                        .ok_or_else(no_point)?;
                     // Where a piece touches the other solid without crossing it (a tangent line
                     // is not a cut), a point on the contact is on both sides at once; any other
                     // point of the piece stands for it.
@@ -2779,9 +2810,12 @@ impl<'a> Work<'a> {
                         })
                     };
                     let at = if touching(uv) {
-                        dom.interior_points()
-                            .into_iter()
-                            .find(|&c| !touching(c))
+                        ranked
+                            .iter()
+                            .skip(first.map_or(ranked.len(), |i| i + 1))
+                            .filter(|c| inside(c))
+                            .find(|&&c| !touching(c))
+                            .copied()
                             .unwrap_or(uv)
                     } else {
                         uv
@@ -2789,6 +2823,7 @@ impl<'a> Work<'a> {
                     let p = dom.surface.eval(at.x, at.y);
                     self.classify(fi, &dom, at, p, other)?
                 };
+                let loops = dom.loops;
                 if let Some(g) = group
                     && !matches!(class, Class::On { .. })
                 {
@@ -2803,10 +2838,10 @@ impl<'a> Work<'a> {
                     all_names.extend(self.breps[gf.side].face(gf.id).names.iter().cloned());
                 }
                 let mut out = OutFace {
-                    surface: dom.surface.clone(),
-                    reversed: dom.reversed,
+                    surface: face.dom.surface.clone(),
+                    reversed: face.dom.reversed,
                     names: all_names,
-                    loops: dom.loops.clone(),
+                    loops,
                     memo: intact[fi].then(|| b.shared_memo(face.id)),
                     side: Some(face.side),
                 };
@@ -2814,7 +2849,6 @@ impl<'a> Work<'a> {
                     out.flip();
                 }
                 kept.push(out);
-                kept_doms.push((fi, dom));
             }
         }
         Ok(kept)
@@ -2842,7 +2876,12 @@ impl<'a> Work<'a> {
                     !bounds(f) && csi::signed_distance(&f.surface, p).abs() <= tol::LINEAR
                 })
                 .filter_map(|(i, f)| {
-                    let dom = Domain::new(f.surface.clone(), f.reversed, f.loops.clone());
+                    let dom = Domain::sampled(
+                        f.surface.clone(),
+                        f.reversed,
+                        f.loops.clone(),
+                        &self.sampler,
+                    );
                     match dom.locate(p) {
                         Where::Inside(uv) => Some((i, uv)),
                         _ => None,

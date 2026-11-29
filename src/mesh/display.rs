@@ -44,10 +44,13 @@ pub struct Face {
 #[non_exhaustive]
 pub struct Display {
     pub faces: Vec<Face>,
-    /// The face of the solid each of `faces` draws.
+    /// The face of the solid each of `faces` draws, in the solid passed in: after an edit the ids
+    /// name other faces or none.
     pub ids: Vec<FaceId>,
     /// Each edge between faces as a polyline.
     pub edges: Vec<Vec<Point3>>,
+    /// The edge of the solid each of `edges` draws, in the solid passed in, as `ids` is.
+    pub edge_ids: Vec<EdgeId>,
     /// For each edge, the indices in `faces` of the faces it joins, one for each use.
     pub edge_faces: Vec<Vec<usize>>,
     /// For each edge between two distinct faces, the least and greatest signed angle between
@@ -198,6 +201,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
             range
         });
         out.edges.push(points);
+        out.edge_ids.push(e);
         out.edge_faces.push(
             used.iter()
                 .filter_map(|(f, _)| index.get(f).copied())
@@ -526,6 +530,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_cylinder_s_edge_ids_are_its_two_rims_and_not_its_seam() {
+        let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let b = crate::primitive::cylinder(&frame, 10.0, 10.0, "can").unwrap();
+        let d = display(&b).unwrap();
+        assert_eq!((d.edges.len(), d.edge_ids.len()), (2, 2));
+        let mut heights: Vec<f64> = d
+            .edges
+            .iter()
+            .zip(&d.edge_ids)
+            .map(|(line, &e)| {
+                let x = b.edge(e);
+                let curve = x.curve.as_ref().unwrap();
+                let ends = [x.range.0, x.range.1].map(|t| curve.eval(t));
+                assert_eq!([line[0], *line.last().unwrap()], ends);
+                assert_eq!(ends[0].z, ends[1].z, "edge {e:?} is no rim");
+                ends[0].z
+            })
+            .collect();
+        heights.sort_by(f64::total_cmp);
+        assert_eq!(heights, [0.0, 10.0]);
+        let seam = b
+            .edge_ids()
+            .find(
+                |&e| matches!(b.edge_uses(e), &[c0, c1] if b.coedge_face(c0) == b.coedge_face(c1)),
+            )
+            .expect("the side's seam");
+        assert!(!d.edge_ids.contains(&seam));
+    }
+
     fn block(size: [f64; 3]) -> Brep {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         crate::primitive::block(&frame, Vec3::new(size[0], size[1], size[2]), "block").unwrap()
@@ -557,6 +591,26 @@ mod tests {
                     assert!((0..3).map(|i| off[i] * n[i]).sum::<f32>().abs() < 1e-5);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_block_s_edges_each_come_with_the_id_of_the_edge_they_draw() {
+        let b = block([2.0, 3.0, 4.0]);
+        let d = display(&b).unwrap();
+        assert_eq!((d.edges.len(), d.edge_ids.len()), (12, 12));
+        for ((line, &e), faces) in d.edges.iter().zip(&d.edge_ids).zip(&d.edge_faces) {
+            let x = b.edge(e);
+            let curve = x.curve.as_ref().unwrap();
+            assert_eq!(
+                [line[0], *line.last().unwrap()],
+                [curve.eval(x.range.0), curve.eval(x.range.1)]
+            );
+            let mut drawn: Vec<FaceId> = faces.iter().map(|&k| d.ids[k]).collect();
+            let mut using: Vec<FaceId> = b.edge_uses(e).iter().map(|&c| b.coedge_face(c)).collect();
+            drawn.sort();
+            using.sort();
+            assert_eq!(drawn, using);
         }
     }
 
@@ -710,6 +764,7 @@ mod tests {
         let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
         let b = crate::primitive::sphere(&frame, 3.0, "ball").unwrap();
         let d = display_within(&b, 0.01, 0.01).unwrap();
+        assert!(d.edge_ids.is_empty());
         for f in &d.faces {
             for (p, n) in f.positions.iter().zip(&f.normals) {
                 let r = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();

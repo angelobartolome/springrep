@@ -19,6 +19,7 @@ pub(crate) mod classify;
 mod contact;
 pub(crate) mod csi;
 pub(crate) mod domain;
+mod fold;
 mod hulls;
 mod march;
 mod near;
@@ -40,6 +41,7 @@ use std::rc::Rc;
 
 use self::{
     domain::{Domain, Sampler, Trim, UvMap, Where},
+    fold::Part,
     sew::{OutFace, PieceGeom},
     ssi::Ssi,
 };
@@ -1517,6 +1519,7 @@ impl<'a> Work<'a> {
     /// intersection curves are known.
     fn meet(&mut self) -> Result<()> {
         self.pierce();
+        self.sheet_hits()?;
         self.cross_edges();
         self.intersect_faces()?;
         self.place_hits();
@@ -1868,6 +1871,7 @@ impl<'a> Work<'a> {
         for (fa, fb) in pairs {
             let (sa, sb) = (&self.faces[fa].dom.surface, &self.faces[fb].dom.surface);
             if ssi::same_domain_faces(&self.faces[fa].dom, &self.faces[fb].dom) {
+                self.sheets_cross(fa, fb)?;
                 self.coincident.push((fa, fb));
                 continue;
             }
@@ -1985,12 +1989,12 @@ impl<'a> Work<'a> {
                     })
                 })
             });
-            // So is a trace along an edge the faces are tangent along that runs on past both faces,
-            // where the surfaces stay tangent along the edge's curve beyond its ends: the region it
-            // traces in reaches beyond the faces.
+            // So is a trace along an edge the faces are tangent along that runs on past its ends
+            // along its curve, where the surfaces stay tangent beyond them: the region it traces in
+            // reaches beyond the faces, and a point off either face is no meeting of the two.
             let off = |p: Point3| {
                 self.faces[fa].dom.locate(p) == Where::Outside
-                    && self.faces[fb].dom.locate(p) == Where::Outside
+                    || self.faces[fb].dom.locate(p) == Where::Outside
             };
             curves.retain(|c| {
                 let at = |k: usize| {
@@ -2034,6 +2038,99 @@ impl<'a> Work<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Where an edge lying on the spline surface of a face of the other solid passes through the
+    /// face on another sheet of that surface, where it crosses itself: meetings the edge's lying
+    /// on the surface hides from [`Work::pierce`], which a point of the edge projects to the sheet
+    /// it lies on.
+    fn sheet_hits(&mut self) -> Result<()> {
+        let mut found = Vec::new();
+        for &(bi, fi) in &self.on_face {
+            let dom = &self.faces[fi].dom;
+            let base = &self.bases[bi];
+            let (Surface::Nurbs(n), Some(curve)) = (&dom.surface, &base.curve) else {
+                continue;
+            };
+            let reach = padded(&base.bbox, base.tol);
+            let (lo, hi) = (dom.lo, dom.hi);
+            // A patch the curve passes through: the curve within its box's half diagonal of
+            // its middle.
+            let on_edge = Part {
+                patch: &|b: &fold::Bezier| {
+                    let bb = b.bbox();
+                    overlap(&bb, &reach)
+                        && csi::curve_distance(curve, base.range, bb.center()).0
+                            <= 0.5 * bb.diagonal() + base.tol
+                },
+                at: &|uv: Vec2| {
+                    csi::curve_distance(curve, base.range, dom.surface.eval(uv.x, uv.y)).0
+                        <= base.tol
+                },
+                curve: Some((curve, base.range)),
+            };
+            let in_face = Part {
+                patch: &|b: &fold::Bezier| {
+                    b.lo.x <= hi.x && lo.x <= b.hi.x && b.lo.y <= hi.y && lo.y <= b.hi.y
+                },
+                at: &|uv: Vec2| dom.winding(uv) != 0,
+                curve: None,
+            };
+            let crossings = fold::crossings(n, &on_edge, &in_face, true)
+                .map_err(|u| undecided("an edge lying on a face's spline surface", u))?;
+            for x in crossings {
+                let (_, t) = csi::curve_distance(curve, base.range, x.p);
+                let tangent = curve.d1(t).1.unit_or_zero();
+                let normal = dom.surface.normal(x.second.x, x.second.y);
+                found.push(Hit {
+                    p: x.p,
+                    t,
+                    base: bi,
+                    face: fi,
+                    sine: tangent.dot(normal).abs(),
+                });
+            }
+        }
+        self.hits.extend(found);
+        Ok(())
+    }
+
+    /// Where the one spline surface faces `fa` and `fb` lie on crosses itself between them: a point
+    /// of one face on one sheet that is a point of the other on another. Overlaying the faces on
+    /// the surface's parameters takes a point of space to one of them, so there the faces' crossing
+    /// through each other is not found. Refused as unsupported where it does, or where whether it
+    /// does is not decided.
+    fn sheets_cross(&self, fa: usize, fb: usize) -> Result<()> {
+        let (da, db) = (&self.faces[fa].dom, &self.faces[fb].dom);
+        let Surface::Nurbs(n) = &da.surface else {
+            return Ok(());
+        };
+        if da.surface != db.surface {
+            return Ok(());
+        }
+        let meets = |d: &Domain, b: &fold::Bezier| {
+            b.lo.x <= d.hi.x && d.lo.x <= b.hi.x && b.lo.y <= d.hi.y && d.lo.y <= b.hi.y
+        };
+        let first = Part {
+            patch: &|b: &fold::Bezier| meets(da, b),
+            at: &|uv: Vec2| da.winding(uv) != 0,
+            curve: None,
+        };
+        let second = Part {
+            patch: &|b: &fold::Bezier| meets(db, b),
+            at: &|uv: Vec2| db.winding(uv) != 0,
+            curve: None,
+        };
+        match fold::crossing(n, &first, &second) {
+            Ok(None) => Ok(()),
+            Ok(Some(x)) => Err(Error::Unsupported(format!(
+                "two faces lie on one spline surface that crosses itself at ({:.6}, {:.6}, \
+                 {:.6}), where they meet on two of its sheets: overlaying them on its parameters \
+                 misses that meeting",
+                x.p.x, x.p.y, x.p.z
+            ))),
+            Err(u) => Err(undecided("two faces lying on one spline surface", u)),
+        }
     }
 
     /// The vertices that lie inside a base's range, as `(parameter, vertex, distance)` in order.
@@ -3072,6 +3169,16 @@ pub(crate) fn split_poles(
         }
     }
     made
+}
+
+/// The refusal where the search for a spline surface's self-crossings could not decide whether it
+/// crosses itself through `what`.
+fn undecided(what: &str, u: fold::Undecided) -> Error {
+    Error::Unsupported(format!(
+        "could not decide whether the surface under {what} crosses itself there, near \
+         ({:.6}, {:.6}, {:.6})",
+        u.at.x, u.at.y, u.at.z
+    ))
 }
 
 /// The known vertices in `region` where `a` and `b` touch and share nothing else nearby.

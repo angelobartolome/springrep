@@ -1543,6 +1543,38 @@ The booleans resolve where the pieces meet, tangent along the slabs' sides and t
 lines. A face of another kind, or an edge other than a line or a circle, is refused with the error
 the move gave.
 
+Three kinds of solid are grown in closed form first, each to the faces the ways above give it,
+and anything they decline goes on as above. A grown convex body is its Minkowski sum
+with the ball (Schneider 2014, §4.2), whose faces are known outright
+([`offset_convex.rs`](../src/edit/offset_convex.rs),
+[`offset_turned.rs`](../src/edit/offset_turned.rs)):
+
+- **A convex polyhedron** (planar faces of one loop, every vertex inside every face's plane) is
+  built face by face: each face moved out, a cylinder strip about each edge between them and a
+  sphere patch about each vertex, every pcurve but the patches' affine. These are its faces whatever
+  the distance, even where moving the faces out would close an edge (a hip roof whose ends are
+  shallower than its sides shortens its ridge) and the blend could not round the moved solid. A
+  box grown so costs its check alone, about half of moving and rounding.
+- **A convex solid of revolution** whose meridian runs from the axis back to it through bands and
+  caps of planes, cylinders, cones, spheres and tori is one revolve of the meridian's offset: each
+  segment moved out, an arc of radius `d` about each corner and about a point where it leaves the
+  axis at an angle. A point's distance from such a solid is its distance in its own half plane from
+  the meridian region, so this is exact where the region and its mirror are convex, which the
+  normal turning steadily from below the axis's square to above it shows.
+- **A whole torus grown past its axis** is the spindle torus about the same centre circle.
+
+The grown solid's names do not depend on which way it was built, so a guard that sends a solid
+the general way changes only the time taken. Each face moved out keeps its names; the round about
+the `i`th convex edge of the solid grown, in `pick::convex_edges` order on that solid, is
+`<feature>.round_<i>`, whether a blend face, a tube (the union's, the one about a closed round's
+open arc, or one a dimple is kept clear of), a cylinder strip, or the dimple over a hole that
+filled, floored or not, which is the round about the hole's rim; and a ball's patch, at a corner
+or at a cone's convex apex, is `<feature>.corner`. The blend rounds the moved solid's edges,
+so its faces are renamed after the solid's own: where the move kept the topology an edge keeps its
+id, and otherwise a round's edge is the one a point inside it lies `d` from, every other edge
+farther. The blend names its faces under a feature of its own first, so a face of the solid that
+already carries `<feature>.round_<i>`, from an earlier offset, keeps it.
+
 An inward shell whose moved walls cannot be followed (walls that close beside a concave edge, as in
 a neck narrower than twice the wall; a bore's moved wall that runs into another wall) is built the
 same way: the cavity is the solid less the union of its walls' slabs moved in, a tube about each
@@ -2537,6 +2569,8 @@ The papers this document and the source cite by author and year.
   in solid modelling", _Computers in Mechanical Engineering_ 3(1), 1984, pp. 65–73.
 - **Rossignac and Requicha 1986.** J. R. Rossignac and A. A. G. Requicha, "Offsetting operations
   in solid modelling", _Computer Aided Geometric Design_ 3(2), 1986, pp. 129–148.
+- **Schneider 2014.** R. Schneider, _Convex Bodies: The Brunn–Minkowski Theory_, 2nd ed.,
+  Cambridge University Press, 2014.
 - **Seong, Elber and Kim 2006.** J.-K. Seong, G. Elber and M.-S. Kim, "Trimming local and global
   self-intersections in offset curves/surfaces using distance maps", _Computer-Aided Design_ 38(3),
   2006, pp. 183–193.

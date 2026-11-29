@@ -22,12 +22,12 @@ use std::f64::consts::{PI, TAU};
 
 use super::{
     Outline, Path, Picked, SIDES, Section, angle, end_reach, meridian_past, nearest_axis,
-    ring_frame, sew::Use,
+    ring_frame, ring_turn, sew::Use,
 };
 use crate::{
     boolean::{
         csi::{curve_distance, curve_surface, signed_distance},
-        ssi::{Ssi, intersect_closed},
+        ssi::{Ssi, intersect, intersect_closed},
     },
     geom::{Curve, IntersectionCurve, Plane, Surface},
     math::{Aabb, Frame, Point3, Vec2, Vec3},
@@ -107,6 +107,7 @@ impl Lane {
         o: &Outline,
         closes: [Close; 2],
         reach: [f64; 2],
+        walls: [Option<(Point3, Vec3, f64)>; 2],
         feature: &str,
     ) -> Result<Lane, String> {
         let blend = o
@@ -118,6 +119,10 @@ impl Lane {
             .ok_or("a section with no blend side")?
             .segment
             .clone();
+        // A ring's swept turns, from where it starts about its circle: which end a cap is at is
+        // read from them, where a long run on past one end reaches past the half turn opposite
+        // the edge's middle.
+        let mut turned: Option<(Frame, f64, f64)> = None;
         let swept = match s.path {
             // Only the blend face is kept, and the solid it is sewn into is checked whole.
             Path::Prism { frame, length } => sweep::extrude_unchecked(
@@ -147,11 +152,44 @@ impl Lane {
                         turn[k] = past;
                     }
                 }
+                // Where the bound by the nearest point would go most of the way round, the turn
+                // each plane end needs.
+                if span + turn[0] + turn[1] >= TAU - 1e-3 {
+                    for k in 0..2 {
+                        let plane = match closes[k] {
+                            Close::Plane { origin, normal } => Some((origin, normal, 0.0)),
+                            Close::Cross { .. } => walls[k],
+                            Close::Square => None,
+                        };
+                        let Some((origin, normal, past)) = plane else {
+                            continue;
+                        };
+                        if meridian_past(&circle, t0, span, k, origin, normal).is_some() {
+                            continue;
+                        }
+                        // Past a corner's wall the strip runs as far on as its section can, up to
+                        // its reach there; one that cannot reach the plane at all runs on under it.
+                        let turned = ring_turn(
+                            &circle,
+                            (t0, span),
+                            k,
+                            &o.profile,
+                            (origin, normal),
+                            past,
+                            true,
+                        );
+                        match turned {
+                            Some(t) => turn[k] = turn[k].min(t),
+                            None => return Err(super::UNDER_END.into()),
+                        }
+                    }
+                }
                 let total = span + turn[0] + turn[1];
                 if total >= TAU - 1e-3 {
                     return Err("a blend on most of a circle that ends on other faces".into());
                 }
                 let f = ring_frame(&circle, t0 - turn[0]);
+                turned = Some((circle, t0 - turn[0], total));
                 sweep::revolve_unchecked(&o.profile, &f, circle.origin, circle.z, total, feature)
             }
         }
@@ -194,7 +232,16 @@ impl Lane {
                 found[0][k] = true;
             } else {
                 let mid = curve.eval(0.5 * (edge.range.0 + edge.range.1));
-                let k = usize::from(lane.locate(mid).1 > 0.5);
+                let k = match turned {
+                    Some((circle, start, total)) => {
+                        let l = circle.to_local(mid);
+                        let from = (l.y.atan2(l.x) - start).rem_euclid(TAU);
+                        // Past the middle of the swept turn, short of where it would come round
+                        // to its start again, the cap is the far end's.
+                        usize::from(from > 0.5 * total && from < 0.5 * (total + TAU))
+                    }
+                    None => usize::from(lane.locate(mid).1 > 0.5),
+                };
                 lane.caps[k] = c;
                 found[1][k] = true;
             }
@@ -295,6 +342,29 @@ impl Lane {
 /// The root of `h` between `lo` and `hi`, where it changes sign: false position, halving the
 /// kept end's weight when it is kept twice (the Illinois rule; G. Dahlquist and Å. Björck,
 /// "Numerical Methods", 1974, section 6.4).
+/// The root of `h` within `(lo, hi)` nearest `u`, in steps out from it either way that start at
+/// four times `h(u)` over its slope's scale (`size`) and double, so of two roots on either side
+/// the nearer is taken, where one wide bracket holding three roots gives any of them.
+fn nearest_root(h: impl Fn(f64) -> f64, u: f64, (lo, hi): (f64, f64), size: f64) -> Option<f64> {
+    let u = u.clamp(lo, hi);
+    let mut step = (4.0 * h(u).abs()).max(1e-9 * size);
+    let (mut below, mut above) = (u, u);
+    while below > lo || above < hi {
+        let (b, a) = ((below - step).max(lo), (above + step).min(hi));
+        let up = (a > above).then(|| root(&h, above, a)).flatten();
+        let down = (b < below).then(|| root(&h, b, below)).flatten();
+        match (down, up) {
+            (Some(d), Some(x)) => return Some(if u - d <= x - u { d } else { x }),
+            (Some(d), None) => return Some(d),
+            (None, Some(x)) => return Some(x),
+            (None, None) => {}
+        }
+        (below, above) = (b, a);
+        step *= 2.0;
+    }
+    None
+}
+
 fn root(h: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> Option<f64> {
     let (mut a, mut b) = (h(lo), h(hi));
     if a == 0.0 {
@@ -355,13 +425,41 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     let on_contact = |q: Vec2| q.x.abs() <= tol::LINEAR || (q.x - across).abs() <= tol::LINEAR;
     let cornered = on_contact(fa) && on_contact(fb) && (fa.x - fb.x).abs() > 0.5 * across;
     let lost = Cell::new(false);
+    // The point last taken: one asked for with no seed starts from it, so the first points, taken
+    // in order from `a`, follow the curve through `a` where a line across the strip meets the
+    // other surface twice.
+    let last = Cell::new(None::<Point3>);
+    // Every point taken, by its place along the chord: a point asked for between two of them
+    // starts from the chord between those, which lies on the crease's own side where a seed off
+    // the fit so far, swinging between its points, can fall nearer another curve.
+    let taken = std::cell::RefCell::new(vec![(0.0, a), (1.0, b)]);
     let sample = |s: f64, near: Option<Point3>| -> Point3 {
         if s <= 0.0 {
+            last.set(Some(a));
             return a;
         }
         if s >= 1.0 {
             return b;
         }
+        let between = {
+            let t = taken.borrow();
+            let below = t
+                .iter()
+                .filter(|x| x.0 < s)
+                .max_by(|x, y| x.0.total_cmp(&y.0));
+            let above = t
+                .iter()
+                .filter(|x| x.0 > s)
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            match (below, above) {
+                // Only where the two are close enough that the chord between follows the crease.
+                (Some(&(s0, p0)), Some(&(s1, p1))) if s1 - s0 < 0.2 => {
+                    Some(p0.lerp(p1, (s - s0) / (s1 - s0)))
+                }
+                _ => None,
+            }
+        };
+        let near = between.or(near).or(last.get());
         let base = fa + chord * s;
         let at = |u: f64| {
             let q = base + square * u;
@@ -383,15 +481,12 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
             }
             // The one crossing in the box is bracketed first about a point known to be near it,
             // as far out as that point is off the other surface, and then further.
-            let beside = near.filter(|_| lo <= hi).and_then(|q| {
-                let u = (flat(q) - base).dot(square).clamp(lo, hi);
-                let mut pad = 4.0 * gap(u).abs() + 1e-12 * length;
-                (0..3).find_map(|_| {
-                    let found = root(gap, (u - pad).max(lo), (u + pad).min(hi));
-                    pad *= 16.0;
-                    found
-                })
-            });
+            // Seeded, the root nearest the seed, which may bow out of the box near `a`: taken
+            // nearest, a second curve through `b` is not mistaken for it.
+            let wide = (lo.min(-length), hi.max(length));
+            let beside = near
+                .filter(|_| lo <= hi)
+                .and_then(|q| nearest_root(gap, (flat(q) - base).dot(square), wide, length));
             beside.or_else(|| root(gap, lo, hi))
         });
         // A curve that bows out of the box, or stops inside the strip, is taken at the nearest
@@ -404,15 +499,22 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
                 u
             })
         });
-        found.map(at).unwrap_or_else(|| {
+        let p = found.map(at).unwrap_or_else(|| {
             lost.set(true);
             a.lerp(b, s)
-        })
+        });
+        last.set(Some(p));
+        if !lost.get() {
+            taken.borrow_mut().push((s, p));
+        }
+        p
     };
     let middle = sample(0.5, None);
     if lost.get() {
         return Err("a blend whose end no section of it crosses".into());
     }
+    last.set(None);
+    taken.borrow_mut().retain(|x| x.0 == 0.0 || x.0 == 1.0);
     let reach = a.dist(b) + a.dist(middle) + tol::LINEAR;
     let pad = Vec3::new(reach, reach, reach);
     let region = Aabb {
@@ -465,6 +567,44 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
     if lost.get() {
         return Err("a blend whose end no section of it crosses".into());
     }
+    // Where the crease leaves an end nearly along the lines across the strip, a point's place
+    // along the chord barely moves it there and the fit by those places does not settle: the
+    // points taken, refined onto both surfaces as they lie, are fitted instead.
+    let fitted = fitted.or_else(|e| {
+        let mut pts = taken.borrow().clone();
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // Near the far end, where the two blends and the face they cross over are tangent, a
+        // line across the strip can miss the crease and meet another curve: only points in a
+        // chain from `a`, none farther from the last kept than a few steps of the chain, are kept.
+        let steps: Vec<f64> = pts.windows(2).map(|w| w[0].1.dist(w[1].1)).collect();
+        let mut sorted = steps.clone();
+        sorted.sort_by(f64::total_cmp);
+        let typical = sorted.get(sorted.len() / 2).copied().unwrap_or(length);
+        let mut along: Vec<Point3> = Vec::with_capacity(pts.len());
+        for (_, p) in pts {
+            let Some(q) = along.last() else {
+                along.push(p);
+                continue;
+            };
+            if q.dist(p) > 1e3 * tol::LINEAR && q.dist(p) <= 8.0 * typical {
+                along.push(p);
+            }
+        }
+        if along.last().is_some_and(|q| q.dist(b) > tol::LINEAR) {
+            along.push(b);
+        }
+        IntersectionCurve::fit(&along, lane.surface().clone(), other.clone(), false).map_err(|_| e)
+    });
+    // Where neither settles, the samples have followed another curve of the two surfaces out
+    // of `a`, which the crease leaves where the two blends turn tangent toward `b`: the crease
+    // is traced from `a` along the two surfaces instead, the branch that reaches `b`.
+    let fitted = match fitted {
+        Ok(c) => Ok(c),
+        Err(e) => match traced_crease(lane.surface(), other, a, b, &region) {
+            Some(run) => return Ok(run),
+            None => Err(e),
+        },
+    };
     let curve = fitted.map_err(|e| e.to_string())?;
     let t = curve.approx.domain();
     Ok(Run {
@@ -472,6 +612,37 @@ fn crossing(lane: &Lane, other: &Surface, a: Point3, b: Point3) -> Result<Run, S
         t,
         from: a,
         to: b,
+    })
+}
+
+/// The curve where surfaces `s` and `other` cross from `a` to `b`, traced along them from `a`
+/// within `region`: the branch that passes within the tolerance of both, run from one to the other.
+fn traced_crease(s: &Surface, other: &Surface, a: Point3, b: Point3, region: &Aabb) -> Option<Run> {
+    let Ok(Ssi::Curves { curves, .. }) = intersect(s, other, region, &mut || vec![a]) else {
+        return None;
+    };
+    curves.into_iter().find_map(|c| {
+        let on = |p: Point3| {
+            let (d, t) = curve_distance(&c.curve, c.range, p);
+            (d <= tol::LINEAR).then_some(t)
+        };
+        let (t0, t1) = (on(a)?, on(b)?);
+        // Fitted again through points of the branch to end exactly at `a` and `b`: traced, it
+        // ends only near `b`, where it runs on tangent to the contacts that meet there.
+        const POINTS: usize = 64;
+        let mut pts: Vec<Point3> = (0..POINTS)
+            .map(|k| c.curve.eval(t0 + (t1 - t0) * k as f64 / POINTS as f64))
+            .collect();
+        pts[0] = a;
+        pts.push(b);
+        let fitted = IntersectionCurve::fit(&pts, s.clone(), other.clone(), false).ok()?;
+        let t = fitted.approx.domain();
+        Some(Run {
+            curve: Curve::Intersection(Box::new(fitted)),
+            t,
+            from: a,
+            to: b,
+        })
     })
 }
 
@@ -601,6 +772,34 @@ fn corner(
 }
 
 /// The direction piece `i`'s edge runs on in past its end `k`.
+/// The wall a piece's end `k` crosses past at a corner: the other piece's, as a point and a
+/// normal toward the side the piece's edge lies on, and how far past it the strip runs, the
+/// piece's reach there seen square to the wall. None for an end that crosses nothing.
+fn cross_wall(
+    body: &Brep,
+    picked: &[Picked],
+    sections: &[Section],
+    closes: &[[Close; 2]],
+    i: usize,
+    k: usize,
+    reach: f64,
+) -> Option<(Point3, Vec3, f64)> {
+    let Close::Cross { other, end, .. } = closes[i][k] else {
+        return None;
+    };
+    let Close::Cross { wall, .. } = closes[other][end] else {
+        return None;
+    };
+    let middle = sections[i].path.place_along(sections[i].p, 0.5);
+    let normal = if (middle - wall.0).dot(wall.1) >= 0.0 {
+        wall.1
+    } else {
+        -wall.1
+    };
+    let along = onward(body, picked, i, k).ok()?;
+    Some((wall.0, normal, reach * normal.dot(along).abs()))
+}
+
 fn onward(body: &Brep, picked: &[Picked], i: usize, k: usize) -> Result<Vec3, String> {
     let edge = body.edge(picked[i].edge);
     let v = if k == 0 { edge.start } else { edge.end };
@@ -798,11 +997,14 @@ pub(super) fn strips(
             reaches(body, picked, sections, outlines, closes, a)?[0],
             reaches(body, picked, sections, outlines, closes, b)?[1],
         ];
+        let walls = [(a, 0), (b, 1)]
+            .map(|(i, k)| cross_wall(body, picked, sections, closes, i, k, reach[k]));
         lanes.push(Lane::swept(
             &run.section,
             &outlines[a],
             [closes[a][0], closes[b][1]],
             reach,
+            walls,
             feature,
         )?);
     }

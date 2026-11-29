@@ -12,7 +12,7 @@ use std::f64::consts::TAU;
 use crate::{
     Error, Result, check,
     error::invalid,
-    geom::{Circle, Cone, Curve, Cylinder, Line, Plane, Sphere, Surface, Torus},
+    geom::{Circle, Cone, Curve, Cylinder, Line, Plane, Sphere, Surface, Torus, revolution_poles},
     math::{Frame, Point3, Transform, Vec2, Vec3},
     numeric::solve_dense,
     tol,
@@ -670,8 +670,29 @@ fn offset_fitted(s: &Surface, d: f64, (u, v): ((f64, f64), (f64, f64))) -> Resul
             })))
         }
         Surface::Revolution(r) => {
+            // The meridian moved along its own normal in its plane, which the surface's normal is
+            // along every parallel: at a pole, where the parallels shrink to a point, the surface's
+            // normal is not defined by its parameters, but the meridian's still is.
+            let mid = 0.5 * (v.0 + v.1);
+            let o = r.origin;
+            let off = |p: Point3| (p - o) - r.axis * ((p - o).dot(r.axis) / r.axis.norm2());
+            let Some(across) = r.axis.cross(off(r.curve.eval(mid))).unit() else {
+                return unsupported(
+                    "offsetting a revolution whose meridian's middle lies on its axis",
+                );
+            };
+            let normal = |t: f64| r.curve.d1(t).1.cross(across).unit();
+            let sign = match normal(mid) {
+                Some(n) if n.dot(s.normal(0.0, mid)) < 0.0 => -1.0,
+                Some(_) => 1.0,
+                None => return unsupported("offsetting a revolution whose meridian stops"),
+            };
+            let along = |t: f64| {
+                let n = normal(t).unwrap_or_else(|| s.normal(0.0, t) * sign);
+                r.curve.eval(t) + n * (sign * d)
+            };
             let breaks = r.curve.breakpoints(v.0, v.1);
-            let fit = fit_offset_curve(&|t| at(0.0, t), v, r.curve.period(), &breaks)?;
+            let fit = fit_offset_curve(&along, v, r.curve.period(), &breaks)?;
             Ok(Surface::Revolution(Box::new(crate::geom::Revolution {
                 curve: Curve::BSpline(fit),
                 origin: r.origin,
@@ -872,10 +893,32 @@ fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
             _ => (a - m, z + m),
         }
     };
-    (
+    let (u, mut v) = (
         side(lo.x, hi.x, s.u_period(), du),
         side(lo.y, hi.y, s.v_period(), dv),
-    )
+    );
+    // A revolution's meridian is not carried past a pole, where it crosses the axis: beyond it the
+    // meridian turns round the axis's other side, where the surface's normal turns over and its
+    // offset jumps, which no spline follows. No edge of the face lies past a pole to need room.
+    if let Surface::Revolution(r) = s {
+        let span = (hi.y - lo.y).abs().max(1e-12);
+        let near = 1e-9 * span;
+        for pole in revolution_poles(r) {
+            let copies = match s.v_period() {
+                Some(p) => (-2..=2).map(|k| pole + k as f64 * p).collect(),
+                None => vec![pole],
+            };
+            for q in copies {
+                if q <= lo.y + near && q > v.0 {
+                    v.0 = q;
+                }
+                if q >= hi.y - near && q < v.1 {
+                    v.1 = q;
+                }
+            }
+        }
+    }
+    (u, v)
 }
 
 /// `s` moved `d` along its natural normal: for planes and the analytic surfaces of revolution the
@@ -919,6 +962,82 @@ pub(crate) fn offset_surface(s: &Surface, d: f64) -> Result<Surface> {
         }),
         other => return unsupported(&format!("offsetting a {} face", other.kind())),
     })
+}
+
+/// The seam `old` over `range` of a surface of revolution `from` moved to the revolution `to`,
+/// where it is a meridian, a line of one `u`: the same parameter line of `to`, which keeps the
+/// parameters, as its meridian curve turned to that `u` over the seam's run of `v`. Where the old
+/// meridian crosses the axis the seam's points have parameters from either half, and the run is
+/// taken on the half the moved meridian holds. `None` where the seam is no meridian, either surface
+/// is no revolution, or the run turns the other way and the moved meridian is not a spline that can
+/// be run backwards exactly.
+fn moved_meridian(
+    from: &Surface,
+    to: &Surface,
+    old: &Curve,
+    (t0, t1): (f64, f64),
+    closed: bool,
+) -> Option<(Curve, (f64, f64))> {
+    let (Surface::Revolution(_), Surface::Revolution(r)) = (from, to) else {
+        return None;
+    };
+    if closed {
+        return None;
+    }
+    // Every pair of parameters each of the seam's ends and middle has: on a meridian that crosses
+    // the axis a point has one from each half ([`Surface::project_all`]), and the seam is the run
+    // of one `u` (wherever it is off the axis; at a pole every `u` names the point) along which
+    // `v` goes one way through the middle.
+    let pairs: Vec<Vec<Vec2>> = [0.0, 0.5, 1.0]
+        .iter()
+        .map(|&k| from.project_all(old.eval(t0 + (t1 - t0) * k)))
+        .collect();
+    let pole = |uv: Vec2| from.line_is_point(uv, false);
+    let (u, v) = pairs[1].iter().filter(|&&m| !pole(m)).find_map(|&m| {
+        let turn = |a: f64| (a - m.x + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let on = |uv: &&Vec2| pole(**uv) || turn(uv.x).abs() <= tol::ANGULAR;
+        // Each end taken a period nearer the middle: the old surface's period, as the moved one
+        // keeps its parameters but may be fitted over less than a turn.
+        let near = |mut x: f64| {
+            if let Some(p) = from.v_period() {
+                while x - m.y > 0.5 * p {
+                    x -= p;
+                }
+                while m.y - x > 0.5 * p {
+                    x += p;
+                }
+            }
+            x
+        };
+        pairs[0].iter().filter(on).find_map(|a| {
+            pairs[2].iter().filter(on).find_map(|z| {
+                let v = [near(a.y), m.y, near(z.y)];
+                let one_way = (v[0] < v[1] && v[1] < v[2]) || (v[0] > v[1] && v[1] > v[2]);
+                // On the half of the meridian the moved one was fitted over.
+                let (lo, hi) = r.curve.domain();
+                let held = v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
+                (one_way && held).then_some((m.x, v))
+            })
+        })
+    })?;
+    let curve = r
+        .curve
+        .transformed(&Transform::rotation(r.origin, r.axis, u));
+    if v[0] < v[1] && v[1] < v[2] {
+        return Some((curve, (v[0], v[2])));
+    }
+    if v[0] > v[1] && v[1] > v[2] {
+        // Run backwards: a spline's reverse, knots mirrored and control points turned round.
+        let Curve::BSpline(b) = &curve else {
+            return None;
+        };
+        let (lo, hi) = (b.knots()[0], b.knots()[b.knots().len() - 1]);
+        let knots: Vec<f64> = b.knots().iter().rev().map(|k| lo + hi - k).collect();
+        let ctrl: Vec<Vec3> = b.control_points().iter().rev().copied().collect();
+        let back = crate::geom::BSpline::new(b.degree(), knots, ctrl).ok()?;
+        return Some((Curve::BSpline(back), (lo + hi - v[0], lo + hi - v[2])));
+    }
+    None
 }
 
 /// The point nearest `p` on every surface of `on`, by Gauss–Newton steps along their normals:
@@ -1264,6 +1383,10 @@ fn move_faces_carried(
                 return unsupported("moving a curved edge of three faces");
             };
             let (from, to) = (&b.face(f).surface, surface_of(f));
+            if let Some(c) = moved_meridian(from, to, old, x.range, x.start == x.end) {
+                edges.push(out.add_edge(c.0, c.1, s, t));
+                continue;
+            }
             let fractions: &[f64] = if x.start == x.end {
                 &[0.0, 1.0 / 3.0, 2.0 / 3.0]
             } else {

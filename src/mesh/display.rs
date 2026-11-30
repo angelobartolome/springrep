@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{MeshOptions, edge_params, tessellate};
 use crate::{
-    Result,
+    Error, Result,
     boolean::same_domain,
     geom::Surface,
     math::Point3,
@@ -87,6 +87,11 @@ pub fn display(b: &Brep) -> Result<Display> {
 /// `b` as a viewer draws it, its faces within `linear` mm of the surface and its edges within
 /// `edge_linear` mm of their curves, each turning by at most [`ANGLE`] across a piece.
 pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display> {
+    if !(edge_linear > 0.0 && edge_linear.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "display edge deflection must be positive and finite: {edge_linear}"
+        )));
+    }
     let mesh = tessellate(
         b,
         &MeshOptions {
@@ -956,6 +961,20 @@ mod tests {
                     "{p:?} has {n:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_edge_deflection_that_is_not_positive_and_finite_is_refused() {
+        let frame = Frame::new(Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let b = crate::primitive::cylinder(&frame, 50.0, 50.0, "can").unwrap();
+        for edge_linear in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let r = display_within(&b, DEFLECTION_MM, edge_linear);
+            assert!(
+                matches!(&r, Err(crate::Error::InvalidInput(m)) if m.contains("edge deflection")),
+                "{edge_linear} gave points per edge {:?}",
+                r.map(|d| d.edges.iter().map(Vec::len).collect::<Vec<_>>())
+            );
         }
     }
 }

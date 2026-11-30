@@ -18,7 +18,9 @@ use super::{MeshOptions, edge_params, tessellate};
 use crate::{
     Result,
     boolean::same_domain,
+    geom::Surface,
     math::Point3,
+    measure::Outline,
     tol,
     topo::{Brep, EdgeId, FaceId},
 };
@@ -95,9 +97,24 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
     let ranges: HashMap<FaceId, std::ops::Range<usize>> = mesh.faces.iter().cloned().collect();
     let order = shell_order(b);
     let index: HashMap<FaceId, usize> = order.iter().enumerate().map(|(k, &f)| (f, k)).collect();
+    // A point's parameters on a face: on a surface of revolution whose meridian crosses its axis,
+    // from the half of the meridian the face uses, whose natural normal is the other half's
+    // turned over.
+    let outlines: HashMap<FaceId, Outline> = b
+        .face_ids()
+        .filter(|&f| matches!(b.face(f).surface, Surface::Revolution(_)))
+        .map(|f| (f, Outline::of(b, f)))
+        .collect();
+    let place = |f: FaceId, p: Point3| {
+        outlines
+            .get(&f)
+            .and_then(|o| o.locate(b, f, p, tol::LINEAR))
+            .unwrap_or_else(|| b.face(f).surface.project(p))
+    };
     let mut faces = Vec::with_capacity(order.len());
     for &f in &order {
         let face = b.face(f);
+        let place = |p: Point3| place(f, p);
         let mut out = Face::default();
         let mut local: BTreeMap<u32, u32> = BTreeMap::new();
         for tri in ranges
@@ -107,7 +124,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
             let mut t = [0u32; 3];
             for (k, &g) in tri.iter().enumerate() {
                 let p = mesh.positions[g as usize];
-                let uv = face.surface.project(p);
+                let uv = place(p);
                 let (_, su, sv) = face.surface.d1(uv.x, uv.y);
                 let outward = |u: f64, v: f64| {
                     let n = face.surface.normal(u, v);
@@ -119,9 +136,12 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
                 if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
                     let far =
                         [tri[(k + 1) % 3], tri[(k + 2) % 3]].map(|j| mesh.positions[j as usize]);
-                    let mid = face.surface.project(far[0].lerp(far[1], 0.5));
+                    let mid = place(far[0].lerp(far[1], 0.5));
                     let n = if su.norm() <= sv.norm() {
-                        outward(mid.x, uv.y)
+                        // From the triangle's side of the pole: where a meridian crosses the
+                        // axis there, the surface's other half lies past it.
+                        let n = face.surface.normal_from(mid.x, uv.y, mid);
+                        f32s(if face.reversed { -n } else { n })
                     } else {
                         outward(uv.x, mid.y)
                     };
@@ -156,7 +176,7 @@ pub fn display_within(b: &Brep, linear: f64, edge_linear: f64) -> Result<Display
     };
     let outward = |f: FaceId, p: Point3| {
         let face = b.face(f);
-        let uv = face.surface.project(p);
+        let uv = place(f, p);
         let (_, su, sv) = face.surface.d1(uv.x, uv.y);
         if su.norm() <= tol::LINEAR || sv.norm() <= tol::LINEAR {
             return None;
@@ -757,6 +777,169 @@ mod tests {
             }
         }
         assert!(fans >= 8, "{fans} triangles at the apex");
+    }
+
+    #[test]
+    fn a_cone_apex_node_faces_out_wherever_the_cone_stands() {
+        // As above, on cones standing on frames away from the origin, their apex up or down. The
+        // apex's parameter there is rounded from the frame, and on most of these lands past the
+        // apex: its normal must still face out of the cone, cos α along the triangle's middle
+        // away from the axis and sin α along the axis away from the base, tan α = r / h.
+        let mut fans = 0;
+        for (k, z) in [
+            Vec3::Z,
+            Vec3::new(0.3, 0.1, 0.9),
+            Vec3::new(0.866, 0.0, 0.5),
+            Vec3::new(0.2, -0.7, 0.3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, (bottom, top, height)) in [(0.0, 1.7, 2.3), (2.0, 0.0, 5.0), (3.3, 0.0, 1.1)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * (3 * k + j + 1) as f64);
+                let frame = Frame::from_axis(at, z.unit().unwrap()).unwrap();
+                let b = crate::primitive::cone(&frame, bottom, top, height, "cone").unwrap();
+                let d = display_within(&b, 0.01, 0.01).unwrap();
+                let (radius, up) = if top > bottom {
+                    (top, -1.0)
+                } else {
+                    (bottom, 1.0)
+                };
+                let apex = frame.origin + frame.z * if top > bottom { 0.0 } else { height };
+                let alpha = f64::atan2(radius, height);
+                for f in &d.faces {
+                    let local = |i: u32| {
+                        let p = f.positions[i as usize];
+                        let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                        frame.to_local(p - apex + frame.origin)
+                    };
+                    for t in &f.triangles {
+                        let Some(i) = (0..3).find(|&i| local(t[i]).norm() < 1e-5) else {
+                            continue;
+                        };
+                        fans += 1;
+                        let (p, q) = (local(t[(i + 1) % 3]), local(t[(i + 2) % 3]));
+                        let mid = (p.y + q.y).atan2(p.x + q.x);
+                        let want = frame.x * (alpha.cos() * mid.cos())
+                            + frame.y * (alpha.cos() * mid.sin())
+                            + frame.z * (up * alpha.sin());
+                        let n = f.normals[t[i] as usize];
+                        let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                        assert!(
+                            n.dist(want) < 1e-5,
+                            "cone {k} {j}: apex normal {n:?} against {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(fans >= 8 * 12, "{fans} triangles at the apexes");
+    }
+
+    #[test]
+    fn a_spindle_torus_draws_its_dimples_facing_out() {
+        // A spindle torus of centre circle `R` and tube `r > R` meets its axis in a dimple at the
+        // height ±h, h² = r² − R², where the tube's outer arc reaches the axis at the angle whose
+        // cosine is −R/r. Each node there faces out of the solid along the axis by h/r: up at the
+        // top dimple, down at the bottom one, on frames where the pole's radius rounds either way.
+        let mut nodes = 0;
+        for (k, (major, minor)) in [(2.0, 3.0), (1.1, 1.3), (0.3, 1.7)].into_iter().enumerate() {
+            for j in 0..4 {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.73 * j as f64);
+                let axis = Vec3::new(0.2 * j as f64, -0.1, 1.0).unit().unwrap();
+                let frame = Frame::from_axis(at, axis).unwrap();
+                let b = crate::primitive::spindle_torus(&frame, major, minor, "t").unwrap();
+                let d = display_within(&b, 0.01, 0.01).unwrap();
+                let h = (minor * minor - major * major).sqrt();
+                for f in &d.faces {
+                    for (p, n) in f.positions.iter().zip(&f.normals) {
+                        let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                        let l = frame.to_local(p);
+                        if l.x.hypot(l.y) > 1e-5 || (l.z.abs() - h).abs() > 1e-5 {
+                            continue;
+                        }
+                        nodes += 1;
+                        let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                        let along = n.dot(frame.z);
+                        let want = l.z.signum() * h / minor;
+                        assert!(
+                            (along - want).abs() < 1e-5,
+                            "torus {k} {j}: {n:?} at {l:?} has {along} along the axis, not {want}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(nodes >= 12 * 16, "{nodes} nodes at the dimples");
+    }
+
+    #[test]
+    fn a_turned_spline_draws_its_tip_facing_out() {
+        // A spline from (2, 0) to the axis at (0, 3.2), turned about the axis on frames away from
+        // the origin: the tip is a pole of the surface of revolution, which the spline leaves along
+        // its end tangent (−a, b), a, b > 0. Each node there faces out along the axis by a / |t|,
+        // the end tangent's turn from the axis, however the meridian's end rounds about the axis.
+        use crate::{
+            geom::BSpline,
+            profile::{NamedSegment, ProfileLoop, Segment},
+            sweep::revolve,
+        };
+        let mut nodes = 0;
+        for j in 0..6 {
+            let pts = [
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(1.8, 1.5, 0.0),
+                Vec3::new(1.0, 2.6 + 0.01 * j as f64, 0.0),
+                Vec3::new(0.0, 3.2, 0.0),
+            ];
+            let side = BSpline::interpolate(&pts).unwrap();
+            let (_, hi) = side.domain();
+            let t = side.eval_ders(hi, 1)[1];
+            let want = t.x.abs() / t.x.hypot(t.y);
+            let line =
+                |a: Vec2, b: Vec2, name: &str| NamedSegment::new(Segment::Line { a, b }, name);
+            let profile = Profile {
+                loops: vec![ProfileLoop {
+                    segments: vec![
+                        line(Vec2::ZERO, Vec2::new(2.0, 0.0), "base"),
+                        NamedSegment::new(
+                            Segment::Spline {
+                                curve: side,
+                                reversed: false,
+                            },
+                            "side",
+                        ),
+                        line(Vec2::new(0.0, 3.2), Vec2::ZERO, "axis"),
+                    ],
+                }],
+            };
+            let at = Vec3::new(1.0, -2.0, 0.5) * (0.61 * j as f64);
+            let axis = Vec3::new(0.1 * j as f64, 0.2, 1.0).unit().unwrap();
+            let frame = Frame::from_axis(at, axis).unwrap();
+            let sketch = Frame::new(at, -frame.y, frame.x).unwrap();
+            let b = revolve(&profile, &sketch, at, axis, std::f64::consts::TAU, "r").unwrap();
+            let d = display_within(&b, 0.01, 0.01).unwrap();
+            for f in &d.faces {
+                for (p, n) in f.positions.iter().zip(&f.normals) {
+                    let p = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                    let l = frame.to_local(p);
+                    if l.x.hypot(l.y) > 1e-5 || (l.z - 3.2).abs() > 1e-5 {
+                        continue;
+                    }
+                    nodes += 1;
+                    let n = Vec3::new(n[0] as f64, n[1] as f64, n[2] as f64);
+                    let along = n.dot(frame.z);
+                    assert!(
+                        (along - want).abs() < 1e-5,
+                        "tip {j}: {n:?} has {along} along the axis, not {want}"
+                    );
+                }
+            }
+        }
+        assert!(nodes >= 6 * 8, "{nodes} nodes at the tips");
     }
 
     #[test]

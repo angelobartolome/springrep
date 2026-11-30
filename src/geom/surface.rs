@@ -90,6 +90,15 @@ fn d_radial(f: &Frame, u: f64) -> Vec3 {
     f.y * u.cos() - f.x * u.sin()
 }
 
+/// Whether a cone's or a torus's signed radius `rho` at a point puts it past the apex or the axis,
+/// on the part of the surface no face lies on, where the natural normal turns over. `scale` bounds
+/// the size of the figures the point is placed from (the frame's origin, the radii, the
+/// parameter), and where `rho` is within the rounding of those, sixteen ulps of `scale`, the
+/// point is the apex, or the pole, itself: rounding alone puts it on either side.
+fn past_axis(rho: f64, scale: f64) -> bool {
+    rho < -16.0 * f64::EPSILON * scale
+}
+
 fn angle_of(local: Vec3) -> f64 {
     if local.x.abs() < 1e-300 && local.y.abs() < 1e-300 {
         0.0
@@ -195,17 +204,43 @@ impl Surface {
     }
 
     /// The unit natural normal. At a pole, where the derivatives' cross product vanishes, it is
-    /// the limit from inside the parameter domain.
+    /// the limit from inside the parameter domain: from the side of the pole the surface's faces
+    /// lie on.
+    ///
+    /// A cone's faces lie on its own nappe, where its radius `R + v·sin a` is not negative, and a
+    /// torus's on its outer sheet, where `major + minor·cos v` is not (springrep turns and reads a
+    /// spindle torus's inner sheet as a surface of revolution). The natural normal of each is that
+    /// radius times a unit vector, so it turns over past the apex, or past the axis, where no face
+    /// lies but a projection or an intersection curve through the apex may land; there it is the
+    /// natural normal, turned over, so that a curve traced across the apex finds it continuous on
+    /// each side. At the apex or pole itself it is the limit from the faces' side. The sign of the
+    /// radius there cannot tell which side that is, nor can an exact comparison of `v` with the
+    /// apex's parameter: a face's apex is placed from a frame, a radius and an angle that were each
+    /// rounded where the cone was made, and its radius lands some ulps of those figures either
+    /// side of zero, its `v` up to a hundred ulps either side of `−R / sin a`. So a radius within
+    /// rounding of zero, sixteen ulps of the figures it is computed from, is the apex.
+    ///
+    /// On a surface of revolution whose meridian ends on the axis, the pole there is the limit from
+    /// inside the meridian's domain, at the end and wherever the point is the end's. Where the
+    /// meridian crosses the axis inside its domain, either half of it may be a face's, and the
+    /// limit is taken from the side of rising `v`; a reader that knows its face reads
+    /// `normal_from`, which takes it from the face's side.
     pub fn normal(&self, u: f64, v: f64) -> Vec3 {
         match self {
             Surface::Plane(s) => s.frame.z,
             Surface::Cylinder(s) => s.frame.radial(u),
             Surface::Cone(s) => {
                 let (sa, ca) = s.half_angle.sin_cos();
-                let rho = s.radius + v * sa;
                 let n = s.frame.radial(u) * ca - s.frame.z * sa;
-                if rho < 0.0 { -n } else { n }
+                let scale = s.frame.origin.norm() + s.radius.abs() + v.abs();
+                if past_axis(s.radius + v * sa, scale) {
+                    -n
+                } else {
+                    n
+                }
             }
+            // The sphere's outward normal: the natural normal's limit from inside at each pole,
+            // the same from either side of it, so no rounding of the pole's latitude turns it.
             Surface::Sphere(s) => {
                 let (sv, cv) = v.sin_cos();
                 s.frame.radial(u) * cv + s.frame.z * sv
@@ -213,7 +248,12 @@ impl Surface {
             Surface::Torus(s) => {
                 let (sv, cv) = v.sin_cos();
                 let n = s.frame.radial(u) * cv + s.frame.z * sv;
-                if s.major + s.minor * cv < 0.0 { -n } else { n }
+                let scale = s.frame.origin.norm() + s.major.abs() + s.minor.abs();
+                if past_axis(s.major + s.minor * cv, scale) {
+                    -n
+                } else {
+                    n
+                }
             }
             _ => {
                 let (_, su, sv) = self.d1(u, v);
@@ -247,17 +287,27 @@ impl Surface {
                 }
                 // A revolution's `su` is `z × (p − o)`, which off its pole grows as `(z × sv)·(v −
                 // v_pole)`: the normal is the limit of `(z × sv) × sv` taken from inside the curve's
-                // domain, not from past its end, where the curve runs on across the axis.
+                // domain, not from past its end, where the curve runs on across the axis. That
+                // holds at the end and anywhere so near it that the point is the end's, where the
+                // meridian may already have crossed the axis by its rounding: a step of `v` from
+                // there, as below, could land past the end and read the normal turned over.
                 if let Surface::Revolution(r) = self
                     && let Some(z) = r.axis.unit()
                 {
                     let (lo, hi) = r.curve.domain();
-                    let inside = if v >= hi { -1.0 } else { 1.0 };
-                    if v <= lo || v >= hi {
-                        let (_, _, sv) = self.d1(u, v);
-                        if let Some(n) = z.cross(sv).cross(sv).unit() {
-                            return n * inside;
-                        }
+                    let top = v - lo > hi - v;
+                    let end = if top { hi } else { lo };
+                    let at_end = v <= lo
+                        || v >= hi
+                        || r.curve.eval(v).dist(r.curve.eval(end)) <= tol::LINEAR;
+                    let pole = at_end || self.line_is_point(Vec2::new(u, v), false);
+                    if pole && let Some(n) = z.cross(sv).cross(sv).unit() {
+                        // A pole inside the meridian's domain, where the meridian crosses the
+                        // axis: the halves either side of it each make the whole surface, a face
+                        // uses one, and the surface alone cannot tell which. The limit is taken
+                        // from the side of rising `v`; a reader that knows its face asks
+                        // `Surface::normal_from`.
+                        return if at_end && top { -n } else { n };
                     }
                 }
                 for (du, dv) in [(0.0, 1e-6), (0.0, -1e-6), (1e-6, 0.0), (-1e-6, 0.0)] {
@@ -268,6 +318,61 @@ impl Surface {
                 }
                 Vec3::ZERO
             }
+        }
+    }
+
+    /// [`Surface::normal`] at `(u, v)` read for a face that `inside`, the parameters of a point of
+    /// the face, lies in: at a pole where the circle of `u` is one point, the natural normal's limit
+    /// from the side of the pole the face lies on, whichever side that is. Away from such a pole,
+    /// and on a surface that has none, [`Surface::normal`].
+    ///
+    /// The natural normal there is `ρ(v)` times a unit vector `m`, `ρ` the signed radius of the
+    /// circle of `u`, which passes through zero at the pole; so the limit is `m` turned by the
+    /// sign `ρ` takes towards `inside`: `sin a·Δv` on a cone, `−sin v·Δv` on a torus, and on a
+    /// surface of revolution `Δv` itself, `m` being `(z × ∂v) × ∂v` (`su` grows as `(z × ∂v)·(v −
+    /// v_pole)` off the pole). `Δv` is `inside`'s `v` less `v`, by the shorter way round where
+    /// `v` is periodic. This decides what [`Surface::normal`] cannot at a pole inside a surface of
+    /// revolution's meridian, where the meridian crosses the axis and either half may be a face's,
+    /// and on the inner sheet of a spindle torus.
+    pub(crate) fn normal_from(&self, u: f64, v: f64, inside: Vec2) -> Vec3 {
+        let normal = || self.normal(u, v);
+        if !self.line_is_point(Vec2::new(u, v), false) {
+            return normal();
+        }
+        let dv = match self.v_period() {
+            Some(t) => {
+                let d = (inside.y - v).rem_euclid(t);
+                if d > 0.5 * t { d - t } else { d }
+            }
+            None => inside.y - v,
+        };
+        let (m, rate) = match self {
+            Surface::Cone(s) => {
+                let (sa, ca) = s.half_angle.sin_cos();
+                (s.frame.radial(u) * ca - s.frame.z * sa, sa)
+            }
+            // A horn torus's tube only touches its axis: the radius is not negative either side.
+            Surface::Torus(s) if s.major >= s.minor => return normal(),
+            Surface::Torus(s) => {
+                let (sv, cv) = v.sin_cos();
+                (s.frame.radial(u) * cv + s.frame.z * sv, -s.minor * sv)
+            }
+            Surface::Revolution(r) => {
+                let (_, _, sv) = self.d1(u, v);
+                let Some(m) = r.axis.cross(sv).cross(sv).unit() else {
+                    return normal();
+                };
+                (m, 1.0)
+            }
+            _ => return normal(),
+        };
+        let side = rate * dv;
+        if side > 0.0 {
+            m
+        } else if side < 0.0 {
+            -m
+        } else {
+            normal()
         }
     }
 
@@ -1297,5 +1402,332 @@ mod tests {
             assert!(off <= 1e-9, "{uv:?}: {got:?} is {off} off");
             assert!((got - uv).norm() <= 1e-9, "{uv:?}: {got:?}");
         }
+    }
+
+    /// `x` moved `k` representable numbers up, or down where `k` is negative.
+    fn ulps(x: f64, k: i32) -> f64 {
+        (0..k.abs()).fold(x, |y, _| if k > 0 { y.next_up() } else { y.next_down() })
+    }
+
+    /// Cones on frames near and far from the origin, of radius 4, 0.1, none and −2 at `v = 0`,
+    /// and half angles wide and narrow, opening along their axis and against it.
+    fn cones() -> Vec<Cone> {
+        let far = Frame::new(
+            Vec3::new(310.0, -1270.0, 45.5),
+            Vec3::new(-0.6, 0.3, 0.2),
+            Vec3::Y,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        for f in [frame(), far] {
+            for radius in [4.0, 0.1, 0.0, -2.0] {
+                for half_angle in [0.4, -0.4, 0.011, 1.2, -1.2] {
+                    out.push(Cone {
+                        frame: f,
+                        radius,
+                        half_angle,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The closed-form unit normal of the nappe of `c` where its radius `R + v·sin a` is positive,
+    /// `cos a·e(u) − sin a·z`, and the step in `v` that leads onto that nappe from the apex.
+    fn own_nappe(c: &Cone, u: f64) -> (Vec3, f64) {
+        let (sa, ca) = c.half_angle.sin_cos();
+        let e = c.frame.x * u.cos() + c.frame.y * u.sin();
+        (e * ca - c.frame.z * sa, sa.signum())
+    }
+
+    #[test]
+    fn a_cones_normal_at_its_apex_is_the_limit_from_its_own_nappe() {
+        // The apex `v = −R / sin a`, and every parameter within a few ulps of it, whose radius is
+        // zero to rounding: each reads the own nappe's closed-form normal. It is the natural
+        // normal's limit from that side, the unit `∂u × ∂v` a step onto the nappe.
+        let mut worst: f64 = 0.0;
+        for c in cones() {
+            let s = Surface::Cone(c.clone());
+            let apex = -c.radius / c.half_angle.sin();
+            for u in [0.0, 0.7, 2.5, 4.4] {
+                let (n, onto) = own_nappe(&c, u);
+                for k in -8..=8 {
+                    let v = ulps(apex, k);
+                    let got = s.normal(u, v);
+                    worst = worst.max(got.dist(n));
+                    assert!(
+                        got.dist(n) <= 1e-15,
+                        "{c:?} at {k} ulps: {got:?}, not {n:?}"
+                    );
+                }
+                let (_, su, sv) = s.d1(u, apex + onto * 1e-6);
+                let limit = su.cross(sv).unit().unwrap();
+                assert!(s.normal(u, apex).dist(limit) <= 1e-15, "{c:?} at u {u}");
+            }
+        }
+        assert!(worst <= 1e-15, "{worst:e}");
+    }
+
+    #[test]
+    fn a_cones_normal_near_its_apex_is_the_natural_normal_of_the_side_it_is_on() {
+        // On the own nappe the closed-form normal, which `∂u × ∂v` points along; past the apex,
+        // where only a projection or a curve through the apex lands, the natural normal turns
+        // over with the radius, and the normal turns with it however near the apex the point is
+        // beyond rounding: from a radius of 1e-12 of the figures the point is placed from on.
+        for c in cones() {
+            let s = Surface::Cone(c.clone());
+            let sa = c.half_angle.sin();
+            let apex = -c.radius / sa;
+            let size = c.frame.origin.norm() + c.radius.abs() + apex.abs();
+            for u in [0.3, 3.9] {
+                let (n, onto) = own_nappe(&c, u);
+                for r in [1e-12, 1e-9, 1e-6, 1e-3, 1.0, 10.0] {
+                    for (side, want) in [(1.0, n), (-1.0, -n)] {
+                        let d = r * size / sa.abs();
+                        let v = apex + onto * side * d;
+                        let got = s.normal(u, v);
+                        assert!(got.dist(want) <= 1e-15, "{c:?} {side} {d}: {got:?}");
+                        let (_, su, sv) = s.d1(u, v);
+                        let natural = su.cross(sv).unit().unwrap();
+                        assert!(got.dist(natural) <= 1e-9, "{c:?} {side} {d}: {natural:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spindle_torus_normal_at_its_poles_is_the_limit_from_its_outer_sheet() {
+        // The tube crosses the axis where `major + minor·cos v = 0`, at `v = ±acos(−major/minor)`.
+        // There, and within a few ulps, the normal is the outer sheet's closed form `cos v·e(u) +
+        // sin v·z`, the natural normal's limit from that sheet; a step past the axis onto the
+        // inner sheet turns it over with the natural normal.
+        let far = Frame::new(
+            Vec3::new(-830.0, 95.0, 2210.0),
+            Vec3::new(0.1, -0.9, 0.3),
+            Vec3::X,
+        )
+        .unwrap();
+        for f in [frame(), far] {
+            for (major, minor) in [(2.0, 5.0), (1.1, 1.3), (0.3, 1.7)] {
+                let s = Surface::Torus(Torus {
+                    frame: f,
+                    major,
+                    minor,
+                });
+                let pole = (-major / minor).acos();
+                for u in [0.0f64, 1.3, 4.1] {
+                    let e = f.x * u.cos() + f.y * u.sin();
+                    for (at, outer) in [(pole, -1.0), (-pole, 1.0)] {
+                        let n = |v: f64| e * v.cos() + f.z * v.sin();
+                        for k in -8..=8 {
+                            let v = ulps(at, k);
+                            let got = s.normal(u, v);
+                            assert!(got.dist(n(v)) <= 1e-15, "{major} {minor} {at} {k}: {got:?}");
+                        }
+                        for d in [1e-9, 1e-6, 1e-3] {
+                            let (_, su, sv) = s.d1(u, at + outer * d);
+                            let limit = su.cross(sv).unit().unwrap();
+                            assert!(s.normal(u, at).dist(limit) <= 2.0 * d, "{at} {d}");
+                            let v = at - outer * d;
+                            let (_, su, sv) = s.d1(u, v);
+                            let natural = su.cross(sv).unit().unwrap();
+                            assert!(s.normal(u, v).dist(-n(v)) <= 1e-15, "{at} {d}");
+                            assert!(s.normal(u, v).dist(natural) <= 1e-9, "{at} {d}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pole_inside_a_meridian_reads_the_normal_from_the_faces_side() {
+        // A whole ellipse about its minor axis's line, the spheroid's meridian: the point at `t`
+        // stands a·cos t out from the axis and c·sin t up it, so it crosses the axis at t = ±π/2,
+        // inside its domain. ∂u × ∂v = a·cos t·(a·sin t·z + c·cos t·e(u)), which tends to +z at
+        // π/2 from below and −z from above; at −π/2, where sin t = −1, the same: +z from below
+        // and −z from above.
+        for (k, (a, c)) in [(3.0, 2.0), (1.5, 1.2), (2.0, 3.0)].into_iter().enumerate() {
+            let f = Frame::from_axis(
+                Vec3::new(1.0, -2.0, 0.5) * (0.61 * k as f64),
+                Vec3::new(0.1 * k as f64, 0.2, 1.0).unit().unwrap(),
+            )
+            .unwrap();
+            let meridian = Curve::Ellipse(crate::geom::Ellipse {
+                frame: Frame::new(f.origin, f.y, f.x).unwrap(),
+                major: a,
+                minor: c,
+            });
+            let s = Surface::Revolution(Box::new(Revolution {
+                curve: meridian,
+                origin: f.origin,
+                axis: f.z,
+            }));
+            let half = std::f64::consts::FRAC_PI_2;
+            for u in [0.0, 0.8, 3.3] {
+                for (pole, below, above) in [(half, f.z, -f.z), (-half, f.z, -f.z)] {
+                    for k in -2..=2 {
+                        let v = ulps(pole, k);
+                        let from_below = s.normal_from(u, v, Vec2::new(u, pole - 1.0));
+                        let from_above = s.normal_from(u, v, Vec2::new(u, pole + 1.0));
+                        assert!(
+                            from_below.dist(below) <= 1e-15,
+                            "{k} {pole}: {from_below:?}"
+                        );
+                        assert!(
+                            from_above.dist(above) <= 1e-15,
+                            "{k} {pole}: {from_above:?}"
+                        );
+                        // Without a face, from rising `v`.
+                        assert!(s.normal(u, v).dist(above) <= 1e-15, "{k} {pole}");
+                    }
+                    // And the natural normal a step off the pole agrees.
+                    let (_, su, sv) = s.d1(u, pole - 1e-6);
+                    assert!(su.cross(sv).unit().unwrap().dist(below) <= 1e-5);
+                }
+            }
+        }
+        // A spindle torus's inner sheet and a cone's far nappe, read for faces on them.
+        let spindle = Surface::Torus(Torus {
+            frame: frame(),
+            major: 2.0,
+            minor: 5.0,
+        });
+        let pole = (-0.4f64).acos();
+        let m = |u: f64, v: f64| {
+            let f = frame();
+            (f.x * u.cos() + f.y * u.sin()) * v.cos() + f.z * v.sin()
+        };
+        assert!(
+            spindle
+                .normal_from(0.7, pole, Vec2::new(0.7, PI))
+                .dist(-m(0.7, pole))
+                <= 1e-15
+        );
+        assert!(
+            spindle
+                .normal_from(0.7, pole, Vec2::new(0.7, 0.0))
+                .dist(m(0.7, pole))
+                <= 1e-15
+        );
+        let c = Cone {
+            frame: frame(),
+            radius: 4.0,
+            half_angle: 0.4,
+        };
+        let apex = -4.0 / 0.4f64.sin();
+        let (n, _) = own_nappe(&c, 1.1);
+        let cone = Surface::Cone(c);
+        assert!(
+            cone.normal_from(1.1, apex, Vec2::new(1.1, apex - 1.0))
+                .dist(-n)
+                <= 1e-15
+        );
+        assert!(
+            cone.normal_from(1.1, apex, Vec2::new(1.1, apex + 1.0))
+                .dist(n)
+                <= 1e-15
+        );
+    }
+
+    #[test]
+    fn a_revolutions_normal_beside_a_pole_at_its_meridians_end_is_the_limit_from_inside() {
+        // A meridian that starts off the axis and ends on it, turned about an axis away from the
+        // origin. Within rounding of the end the point is the pole, where `∂u` vanishes; the
+        // normal is the limit of `(z × ∂v) × ∂v` from inside the meridian's domain, the unit
+        // `∂u × ∂v` a step in from the end, and not the one past the end, where the meridian runs
+        // on across the axis.
+        let axis = Vec3::new(0.1, 0.2, 1.0).unit().unwrap();
+        let f = Frame::from_axis(Vec3::new(1.2, -2.4, 0.6), axis).unwrap();
+        let meridian = BSpline::interpolate(&[
+            f.origin + f.x * 2.0,
+            f.origin + f.x * 1.8 + f.z * 1.5,
+            f.origin + f.x + f.z * 2.6,
+            f.origin + f.z * 3.2,
+        ])
+        .unwrap();
+        for reversed in [false, true] {
+            let mut pts = meridian.clone();
+            if reversed {
+                pts = BSpline::interpolate(&[
+                    f.origin + f.z * 3.2,
+                    f.origin + f.x + f.z * 2.6,
+                    f.origin + f.x * 1.8 + f.z * 1.5,
+                    f.origin + f.x * 2.0,
+                ])
+                .unwrap();
+            }
+            let (lo, hi) = pts.domain();
+            let s = Surface::Revolution(Box::new(Revolution {
+                curve: Curve::BSpline(pts),
+                origin: f.origin,
+                axis,
+            }));
+            let (pole, inward) = if reversed { (lo, 1.0) } else { (hi, -1.0) };
+            for u in [0.0, 0.3, 2.0, 5.5] {
+                let (_, su, sv) = s.d1(u, pole + inward * 1e-6 * (hi - lo));
+                let inside = su.cross(sv).unit().unwrap();
+                let (_, _, sv) = s.d1(u, pole);
+                let limit = axis.cross(sv).cross(sv).unit().unwrap() * inward;
+                assert!(limit.dot(inside) > 1.0 - 1e-9, "{reversed} u {u}");
+                for d in [0.0, 1e-15, 1e-14, 1e-13] {
+                    let v = pole + inward * d;
+                    let got = s.normal(u, v);
+                    assert!(
+                        got.dist(limit) <= 1e-12,
+                        "{reversed} u {u} {d}: {got:?} against {limit:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cone_faces_normal_at_its_apex_faces_its_own_way() {
+        // A face's apex is placed from rounded figures and lands up to a hundred ulps either side
+        // of `−R / sin a`, most often past it on these frames: read there, the normal is still the
+        // one along the generator into the face, the own nappe's closed form.
+        let mut checked = 0;
+        for (k, z) in [
+            Vec3::Z,
+            Vec3::new(0.3, 0.1, 0.9),
+            Vec3::new(0.866, 0.0, 0.5),
+            Vec3::new(0.2, -0.7, 0.3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, (bottom, top, height)) in [(2.0, 0.0, 5.0), (3.3, 0.0, 1.1), (0.0, 0.1, 9.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = Vec3::new(1.0, -2.0, 0.5) * (0.37 * (3 * k + j) as f64);
+                let f = Frame::from_axis(at, z.unit().unwrap()).unwrap();
+                let b = crate::primitive::cone(&f, bottom, top, height, "c").unwrap();
+                for g in b.face_ids() {
+                    let Surface::Cone(c) = &b.face(g).surface else {
+                        continue;
+                    };
+                    let s = &b.face(g).surface;
+                    for &lp in &b.face(g).loops {
+                        for &co in &b.lp(lp).coedges {
+                            let e = b.edge(b.coedge(co).edge);
+                            if !e.is_degenerate() {
+                                continue;
+                            }
+                            for uv in b.coedge_uvs(co, &[e.range.0, e.range.1]) {
+                                let (n, _) = own_nappe(c, uv.x);
+                                let got = s.normal(uv.x, uv.y);
+                                assert!(got.dist(n) <= 1e-15, "{k} {j}: {got:?}, not {n:?}");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 24);
     }
 }

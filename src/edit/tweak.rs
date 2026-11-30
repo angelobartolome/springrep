@@ -226,6 +226,15 @@ pub(crate) fn offset_faces_traced(
                 Error::InvalidInput(_) => r,
                 _ => e.clone(),
             };
+            // A face moved past its radius of curvature, or whose offset runs through itself
+            // where distant parts of it come together, has no moved surface at the move's end,
+            // however it is followed there: only its slab, trimmed where its parallel crosses
+            // itself, builds it.
+            if matches!(&e, Error::Unsupported(why) if why == FOLDED || why == CROSSED) {
+                return slabbed(b, by)
+                    .map(|out| (out, Vec::new(), false))
+                    .map_err(refused);
+            }
             let followed = through::through(b, &paths).or_else(|r| match r {
                 Error::InvalidInput(_) => Err(r),
                 _ => slabbed(b, by).map(|out| (out, Vec::new())).map_err(refused),
@@ -303,11 +312,18 @@ fn slabbed(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
     let feature = "moved";
     let mut grow = vec![b.clone()];
     let mut cut = Vec::new();
-    for f in b.face_ids() {
-        match by.get(&f).copied().unwrap_or(0.0) {
-            d if d > 0.0 => grow.push(super::near::slab(b, f, d, feature)?),
-            d if d < 0.0 => cut.push(super::near::slab(b, f, d, feature)?),
-            _ => {}
+    // Faces moved by one distance together, so those on one closed extrusion that run round its
+    // whole curve between them get the one slab trimmed as a whole ([`super::near::slabs`]).
+    let mut distances: Vec<f64> = by.values().copied().filter(|&d| d != 0.0).collect();
+    distances.sort_by(f64::total_cmp);
+    distances.dedup();
+    for d in distances {
+        let faces = b.face_ids().filter(|f| by.get(f) == Some(&d));
+        let slabs = super::near::slabs(b, faces, d, feature)?;
+        if d > 0.0 {
+            grow.extend(slabs);
+        } else {
+            cut.extend(slabs);
         }
     }
     let grown = crate::boolean::union_all(&grow.iter().collect::<Vec<_>>())?;
@@ -347,10 +363,31 @@ fn offset_kept(b: &Brep, by: &HashMap<FaceId, f64>) -> Result<Brep> {
                 // The union of the faces' parameter boxes.
                 let wide = (f64::INFINITY, f64::NEG_INFINITY);
                 let (mut u, mut v) = (wide, wide);
+                let (mut lo, mut hi) = (
+                    Vec2::new(f64::INFINITY, f64::INFINITY),
+                    Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                );
                 for &f in &faces {
                     let (fu, fv) = face_box(b, f);
                     u = (u.0.min(fu.0), u.1.max(fu.1));
                     v = (v.0.min(fv.0), v.1.max(fv.1));
+                    let (l, h) = face_params(b, f);
+                    lo = Vec2::new(lo.x.min(l.x), lo.y.min(l.y));
+                    hi = Vec2::new(hi.x.max(h.x), hi.y.max(h.y));
+                }
+                // The faces' own stretch of the curve they bend along, short of a whole period
+                // (round which [`offset_fitted`] looks itself): its offset must not cross itself.
+                let along = match surface {
+                    Surface::Extrusion(e) => Some(((lo.x, hi.x), e.curve.period())),
+                    Surface::Revolution(r) => Some(((lo.y, hi.y), r.curve.period())),
+                    _ => None,
+                };
+                if let Some(((t0, t1), period)) = along
+                    && t1 > t0
+                    && period.is_none_or(|p| t1 - t0 < p - 1e-9 * p)
+                    && parallel_crosses(surface, natural, (t0, t1), false)
+                {
+                    return unsupported(CROSSED);
                 }
                 offset_fitted(surface, natural, (u, v))?
             }
@@ -562,19 +599,23 @@ pub(crate) fn fit_offset_curve(
         }
         nodes.push(t1);
         let pts: Vec<Point3> = nodes.iter().map(|&t| true_at(t)).collect();
+        // At a break the offset's second derivative may jump (a C² spline's curvature has a kink
+        // there), and differences across it err by the step times the jump, which no finer fit
+        // makes up: there they are taken on one side, as at a closed curve's start, which may be
+        // a break.
+        let at_break =
+            |t: f64| cuts[1..cuts.len() - 1].contains(&t) || (closed.is_some() && t == t0);
         let dirs: Vec<Vec3> = nodes
             .iter()
             .map(|&t| {
-                derivative(
-                    true_at,
-                    t,
-                    h,
-                    if closed.is_some() {
-                        (f64::MIN, f64::MAX)
-                    } else {
-                        (t0, t1)
-                    },
-                )
+                let bounds = if at_break(t) {
+                    (t, f64::MAX)
+                } else if closed.is_some() {
+                    (f64::MIN, f64::MAX)
+                } else {
+                    (t0, t1)
+                };
+                derivative(true_at, t, h, bounds)
             })
             .collect();
         let m = nodes.len() - 1;
@@ -633,6 +674,15 @@ pub(crate) fn fit_offset_curve(
     }
     unsupported("offsetting a face whose offset no spline holds to the tolerance")
 }
+
+/// Why a face moved past its radius of curvature is not moved onto a fitted offset.
+const FOLDED: &str =
+    "offsetting a face past its radius of curvature, where its offset loops over itself";
+
+/// Why a face whose offset crosses itself where distant parts of it come together is not moved
+/// onto a fitted offset.
+const CROSSED: &str =
+    "offsetting a face whose offset crosses itself where distant parts of the face come together";
 
 /// Samples along each parameter where [`folds`] looks for the offset running backwards.
 const FOLD_SAMPLES: usize = 256;
@@ -742,13 +792,17 @@ pub(crate) fn offset_fitted(
     let mid = Vec2::new(0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
     let at = |a: f64, b: f64| s.eval(a, b) + s.normal_from(a, b, mid) * d;
     if folds(s, d, (u, v)) {
-        return unsupported(
-            "offsetting a face past its radius of curvature, where its offset loops over itself",
-        );
+        return unsupported(FOLDED);
     }
     match s {
         Surface::Extrusion(e) => {
             let breaks = e.curve.breakpoints(u.0, u.1);
+            if let Some(period) = e.curve.period()
+                && u.1 - u.0 >= period - 1e-9 * period
+                && parallel_crosses(s, d, (u.0, u.0 + period), true)
+            {
+                return unsupported(CROSSED);
+            }
             let fit = fit_offset_curve(&|t| at(t, 0.0), u, e.curve.period(), &breaks)?;
             Ok(Surface::Extrusion(Box::new(crate::geom::Extrusion {
                 curve: Curve::BSpline(fit),
@@ -863,6 +917,63 @@ pub(crate) fn offset_fitted(
     }
 }
 
+/// Whether the offset by `d` of `s`, an extrusion or a revolution whose meridian lies in a plane
+/// through its axis, crosses itself over `(t0, t1)` of its curve (round its whole period where
+/// `closed`) where distant parts of the curve come within `d` of each other (a neck moved
+/// through, a channel's sides moved together), though nowhere past its radius of curvature: its
+/// curve moved in the plane square to the extrusion, or its meridian in its half plane, whose
+/// crossings are lines or circles the moved surface runs through itself along. The checker does not
+/// find a face that crosses itself, so such an offset is not fitted. `false` for any other surface.
+fn parallel_crosses(s: &Surface, d: f64, (t0, t1): (f64, f64), closed: bool) -> bool {
+    let (curve, fr, at) = match s {
+        Surface::Extrusion(e) => {
+            let Some(fr) = e
+                .dir
+                .unit()
+                .and_then(|up| Frame::from_axis(e.curve.eval(t0), up).ok())
+            else {
+                return false;
+            };
+            (&e.curve, fr, Vec2::new(0.5 * (t0 + t1), 0.0))
+        }
+        Surface::Revolution(r) if in_meridian_plane(r) => {
+            let mid = 0.5 * (t0 + t1);
+            let q = r.curve.eval(mid) - r.origin;
+            let radial = q - r.axis * (q.dot(r.axis) / r.axis.norm2());
+            let (Some(radial), Some(axis)) = (radial.unit(), r.axis.unit()) else {
+                return false;
+            };
+            let Ok(fr) = Frame::new(r.origin, radial.cross(axis), radial) else {
+                return false;
+            };
+            (&r.curve, fr, Vec2::new(0.0, mid))
+        }
+        _ => return false,
+    };
+    let flat = |v: Vec3| {
+        let l = fr.dir_to_local(v);
+        Vec2::new(l.x, l.y)
+    };
+    let eval = |t: f64| {
+        let (p, dp, ddp) = curve.d2(t);
+        let l = fr.to_local(p);
+        (Vec2::new(l.x, l.y), flat(dp), flat(ddp))
+    };
+    let breaks = curve.breakpoints(t0, t1);
+    let stretch = super::parallel::Stretch {
+        eval: &eval,
+        start: t0,
+        end: t1,
+        closed,
+        breaks: &breaks,
+    };
+    // The side the surface's normal, by `d`'s sign, takes from the curve's left, in the middle.
+    let n = flat(s.normal(at.x, at.y));
+    let side = n.dot(eval(0.5 * (t0 + t1)).1.perp()).signum() * d.signum();
+    // Where a near touch of the polyline closes on no crossing, the offset is fitted as before.
+    super::parallel::crosses_far(&stretch, side, d.abs()).unwrap_or(false)
+}
+
 /// The bicubic through `at` on the grid of every block of `ubl` × `vbl`, the parameter nodes of
 /// each block in each direction: each block's tensor-product interpolant (rows through the grid,
 /// then columns through the rows' control points), joined to the next at a triple knot. Blocks
@@ -941,13 +1052,10 @@ fn fit_blocks(
     crate::geom::NurbsSurface::new((3, 3), (ku, kv), (nu, nv), ctrl, None)
 }
 
-/// The box of `f`'s boundary in its surface's parameters, read from its pcurves (a pole's among
-/// them, so a face closing on one spans all of it), each side grown by a tenth of its span so the
-/// moved edges stay inside. Along a period the face wraps whole, it is that one period; along one
-/// it does not, it may run past the period's ends; otherwise it is held to the surface's domain.
-pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
+/// The least and greatest parameters of `f`'s boundary on its surface, read from its pcurves (a
+/// pole's among them).
+pub(crate) fn face_params(b: &Brep, f: FaceId) -> (Vec2, Vec2) {
     let face = b.face(f);
-    let s = &face.surface;
     let (mut lo, mut hi) = (
         Vec2::new(f64::INFINITY, f64::INFINITY),
         Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
@@ -960,6 +1068,16 @@ pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
             }
         }
     }
+    (lo, hi)
+}
+
+/// The box of `f`'s boundary in its surface's parameters, read from its pcurves (a pole's among
+/// them, so a face closing on one spans all of it), each side grown by a tenth of its span so the
+/// moved edges stay inside. Along a period the face wraps whole, it is that one period; along one
+/// it does not, it may run past the period's ends; otherwise it is held to the surface's domain.
+pub(crate) fn face_box(b: &Brep, f: FaceId) -> ((f64, f64), (f64, f64)) {
+    let s = &b.face(f).surface;
+    let (lo, hi) = face_params(b, f);
     let (du, dv) = match s {
         Surface::Extrusion(e) => (Some(e.curve.domain()), None),
         Surface::Revolution(r) => (None, Some(r.curve.domain())),
@@ -1099,10 +1217,21 @@ fn moved_meridian(
             pairs[2].iter().filter(on).find_map(|z| {
                 let v = [near(a.y), m.y, near(z.y)];
                 let one_way = (v[0] < v[1] && v[1] < v[2]) || (v[0] > v[1] && v[1] > v[2]);
-                // On the half of the meridian the moved one was fitted over.
+                // On the half of the meridian the moved one was fitted over. Projection reads a
+                // closed meridian's parameter in its first period, where the face's own may lie
+                // whole periods off (a groove's ellipse run from −3π/2 to −π/2): the moved
+                // meridian was fitted over the face's, so the run is shifted by whole periods
+                // onto it.
                 let (lo, hi) = r.curve.domain();
-                let held = v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
-                (one_way && held).then_some((m.x, v))
+                let held = |v: &[f64; 3]| v.iter().all(|&x| x >= lo - 1e-12 && x <= hi + 1e-12);
+                let shifts = from.v_period().map_or(vec![0.0], |p| {
+                    (-3..=3).map(|k| k as f64 * p).collect::<Vec<f64>>()
+                });
+                let v = shifts
+                    .into_iter()
+                    .map(|k| v.map(|x| x + k))
+                    .find(|v| held(v))?;
+                one_way.then_some((m.x, v))
             })
         })
     })?;
@@ -1469,8 +1598,21 @@ fn move_faces_carried(
                 return unsupported("moving a curved edge of three faces");
             };
             let (from, to) = (&b.face(f).surface, surface_of(f));
-            if let Some(c) = moved_meridian(from, to, old, x.range, x.start == x.end) {
-                edges.push(out.add_edge(c.0, c.1, s, t));
+            if let Some((c, (v0, v1))) = moved_meridian(from, to, old, x.range, x.start == x.end) {
+                // The moved meridian keeps the old parameters, but its ends are the moved
+                // vertices, which the faces beside it may have carried along it (a groove's mouth
+                // grown, its corner moving down the groove): the run is taken between them.
+                let (lo, hi) = c.domain();
+                let span = (v1 - v0).abs();
+                let near = |p: Point3, v: f64| {
+                    let w = c.project(p, (v - span).max(lo), (v + span).min(hi));
+                    (c.eval(w).dist(p) <= tol::LINEAR).then_some(w)
+                };
+                let range = match (near(a, v0), near(z, v1)) {
+                    (Some(w0), Some(w1)) if w0 < w1 => (w0, w1),
+                    _ => (v0, v1),
+                };
+                edges.push(out.add_edge(c, range, s, t));
                 continue;
             }
             let fractions: &[f64] = if x.start == x.end {

@@ -1477,8 +1477,9 @@ contact, is checked to hold no other edge of the face, from each edge's ends and
 its curve is stationary along a measure that rises steadily across the face from the edge: along it
 on a plane beside a straight edge, along the axis on a cylinder, cone or sphere, out from the axis
 on a plane square to it, round the tube on a torus. The region between the corner and the section is
-cut from a convex edge and added to a concave one, such as a boss's foot: the concave tool is that
-region itself, its sides on the two faces. A tool run on past its edge would take whatever else of the solid lies along
+cut from a convex edge and added to a concave one, such as a boss's foot: either way the tool is
+that region itself, its sides on the two faces, for a tool reaching on past a convex edge's faces
+into the air would take whatever else of the solid lies there. A tool run on past its edge would take whatever else of the solid lies along
 the same line or round the same ring, so it ends on the face at each end of the edge's run, the
 edges that continue it between the same two faces on the same line or circle (a rim split at the
 seam of its side is one run): cut back to that face's plane, or on a ring whose ends lie in planes
@@ -1518,11 +1519,23 @@ along each, its sizes linear along the edge. That section is a fixed figure scal
 stretched along the faces (the line) by sizes linear in the distance along the edge, so each of its
 points moves on a straight line, and the blend surface is exactly the ruled surface between the two
 end sections: an oblique circular cone for the round, and for the chamfer a plane where its
-distances keep their ratio and a hyperbolic paraboloid otherwise. The tool is the ruled loft of the
-region between the corner and the end sections, or a loft to the edge's vertex where the round's
-radius is 0 there; it is cut from a convex edge and added to a concave one. Both ends must lie on a
-plane square to the edge, the only other face at the vertex, and each contact strip and end section
-is checked, exactly against the lines and circles bounding its face, to hold nothing but the blend.
+distances keep their ratio and a hyperbolic paraboloid otherwise. The blend ends on the plane of
+the faces beyond each end of the edge ([`shaped/ends.rs`](../src/blend/shaped/ends.rs)), square to
+it or not: its sizes run on evenly past the vertex, and it stops where each of its lines crosses
+the plane. There the round's arc, carried along its lines by a projective map (its section is a
+fixed figure scaled about the corner), is a rational quadratic through the two contacts with the
+corner as its middle control point, its weights the arc's times the rate each line leaves the
+plane; the chamfer's line becomes the rational quadratic whose weights are the rates at its ends
+and their mean. The tool is the region between the edge and the blend surface between those two
+curves, sewn exactly from its faces: each face's strip, each end's region, and the surface ruled
+between the curves' weighted control points, which has a pole where a radius is 0 and a line where
+a chamfer distance is 0. It is cut from a convex edge and added to a concave one. Several faces
+beyond an end must lie on one plane; a face there that is not flat is refused. Each strip and
+end region is checked to hold no other edge of its face: an edge comes within the tolerance of the
+region's hull, its sides moved out by it, exactly for any curve, since between the points where a
+curve is stationary along a side's normal its distance from that side runs one way
+([`shaped/fit.rs`](../src/blend/shaped/fit.rs)). A blend whose contact lines do not run out
+through the plane they end on, or whose sizes fall to 0 before they reach it, is refused.
 
 ## Moving faces
 

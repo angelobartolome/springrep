@@ -87,8 +87,8 @@ pub(crate) fn slab_of(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Bre
         Surface::Extrusion(_) => extruded_slab(s, f, by, feature)?,
         other => {
             return unsupported(&format!(
-                "the points near a {} face: its slab is not built",
-                other.kind()
+                "the points near {} face: its slab is not built",
+                other.a_kind()
             ));
         }
     })
@@ -140,8 +140,8 @@ fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment
         }
         other => {
             return unsupported(&format!(
-                "the slab of a plane face bounded by a {} edge",
-                other.kind()
+                "the slab of a plane face bounded by {} edge",
+                other.a_kind()
             ));
         }
     })

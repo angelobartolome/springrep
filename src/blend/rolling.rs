@@ -4,7 +4,10 @@
 //! A chamfer along such a chain sweeps its bevel the same way ([`Shape::Bevel`]): in the plane
 //! square to the chain at each point, the straight line between the two faces' traces at the
 //! chamfer's straight distances from the chain, each found by Newton steps on the point whose rows
-//! are its face's normal, the chain's tangent and the direction from the chain. A round whose
+//! are its face's normal, the chain's tangent and the direction from the chain. A chamfer of a
+//! distance and an angle takes its bevel from side 0's point at the distance, turned from that
+//! trace by the angle, to where it meets side 1's face, found by Newton steps whose last row is the
+//! line's normal in the plane ([`Shape::Angled`]). A round whose
 //! radius varies along the chain sweeps the circle tangent to both traces in that plane
 //! ([`Shape::Circle`]); a chamfer's distances may vary too, each evenly with length along an open
 //! chain. Neither is a ball's: their contacts are not their nearest points on the faces, and their
@@ -72,6 +75,8 @@ use crate::{
 
 /// How far a sampled blend may stray from the true one, as a fraction of the linear tolerance.
 const FIT: f64 = 0.1;
+/// Even steps along the chain at which an angled bevel's reach is measured.
+const REACH_STEPS: usize = 16;
 /// Section counts tried in turn for a segment; the last that still misses [`FIT`] refuses.
 const SAMPLES: [usize; 10] = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 /// Even steps along an edge, or between two bounds, at which the edge's or the contacts' face
@@ -228,6 +233,12 @@ pub(super) enum Shape {
     /// distance `setback[k]` from the chain, as a chamfer on a straight or circular edge measures
     /// it: the chord on a curved trace.
     Bevel { setback: [[f64; 2]; 2] },
+    /// The straight bevel from the point of side 0's trace in that plane at the straight distance
+    /// `distance` from the chain, leaving the trace there at `angle` to it, turned back toward the
+    /// chain into the material at a convex edge and into the groove at a concave one, to where it
+    /// first meets side 1's trace, as a chamfer of a distance and an angle on a straight or
+    /// circular edge makes it. Side 1's distance runs with the faces' angle along the chain.
+    Angled { distance: f64, angle: f64 },
 }
 
 impl Shape {
@@ -238,6 +249,7 @@ impl Shape {
             Shape::Ball { radius } => [radius; 2],
             Shape::Circle { radius } => [at(radius); 2],
             Shape::Bevel { setback } => [at(setback[0]), at(setback[1])],
+            Shape::Angled { distance, .. } => [distance; 2],
         }
     }
 
@@ -247,15 +259,19 @@ impl Shape {
             Shape::Ball { .. } => false,
             Shape::Circle { radius } => radius[0] != radius[1],
             Shape::Bevel { setback } => setback.iter().any(|x| x[0] != x[1]),
+            Shape::Angled { .. } => false,
         }
     }
 
-    /// The largest size anywhere along the chain: how far the section reaches from it.
+    /// The largest size anywhere along the chain: how far the section reaches from it. An angled
+    /// bevel's side 1 reaches as far as the faces' angle takes it, which [`rolled`] measures; this
+    /// is its side 0's.
     fn reach(&self) -> f64 {
         match *self {
             Shape::Ball { radius } => radius,
             Shape::Circle { radius } => radius[0].max(radius[1]),
             Shape::Bevel { setback } => setback.iter().flatten().fold(0.0, |m, &x| m.max(x)),
+            Shape::Angled { distance, .. } => distance,
         }
     }
 
@@ -834,7 +850,11 @@ impl Roll<'_> {
     /// next link can lie that far times its reach from the one the segment's own sections run on
     /// to: a step the fit cannot follow, which no sampling closes (1.3e-8 at a vane's foot on a
     /// spherical crown, chamfered 1). The segment's end then stands off the section shared with
-    /// the next by as much, within the tolerance. A ball's sections stay where they were made.
+    /// the next by as much, within the tolerance. A ball's sections stay where they were made: a
+    /// ball in any plane through the chain's point touches both faces, so its section lies on the
+    /// one true round whichever link it was found square to, and the end section a segment shares
+    /// with the next is exact. Square to its own link, it would end on another ball a little way
+    /// along the centres' path, and the two would part there.
     fn place_in(&self, i: usize, u: f64) -> Place {
         let past = !self.closed && (u < 0.0 || u > self.total);
         match self.stretch_of(u) {
@@ -975,6 +995,7 @@ impl Roll<'_> {
             Shape::Ball { .. } => {}
             Shape::Circle { .. } => return self.circle(at),
             Shape::Bevel { .. } => return self.bevel(at),
+            Shape::Angled { distance, angle } => return self.angled(at, distance, angle),
         }
         match guess {
             Some(g) => self.settled(at, g).or_else(|_| self.section_at(at, None)),
@@ -1116,8 +1137,20 @@ impl Roll<'_> {
         k: usize,
         d: f64,
     ) -> Result<(Point3, FaceId)> {
+        self.side_point(i, k, |f| self.trace_point(e, along, i, k, f, d))
+    }
+
+    /// Side `k`'s point `on(f)` of a face `f`: on link `i`'s own face where it lies in it, else on
+    /// whichever other face of that side about the link holds it, by the face's trimmed domain, as
+    /// [`Roll::foot`] chooses; where none does (past an open chain's end) on the own face's surface.
+    fn side_point(
+        &self,
+        i: usize,
+        k: usize,
+        on: impl Fn(FaceId) -> Result<Point3>,
+    ) -> Result<(Point3, FaceId)> {
         let own = self.links[i].faces[k];
-        let p = self.trace_point(e, along, i, k, own, d)?;
+        let p = on(own)?;
         let near = self.near(i, k);
         let in_face = |f: FaceId, p: Point3| {
             self.domains
@@ -1136,7 +1169,7 @@ impl Roll<'_> {
             }
         }
         for f in others {
-            if let Ok(q) = self.trace_point(e, along, i, k, f, d)
+            if let Ok(q) = on(f)
                 && in_face(f, q)
             {
                 return Ok((q, f));
@@ -1151,6 +1184,73 @@ impl Roll<'_> {
         let d = self.sizes(at)?;
         let (a, fa) = self.trace_side(e, along, i, 0, d[0])?;
         let (b, fb) = self.trace_side(e, along, i, 1, d[1])?;
+        Ok(Section {
+            centre: a + (b - e),
+            contact: [a, b],
+            face: [fa, fb],
+            radius: None,
+        })
+    }
+
+    /// An angled bevel's section at `at` ([`Shape::Angled`]): from side 0's trace point `a` at
+    /// `distance`, along the direction in the plane square to the chain that turns from the trace's
+    /// tangent there, pointing back toward the chain, by `angle`, toward the material at a convex
+    /// edge and into the groove at a concave one, to where that line first meets side 1's face.
+    fn angled(&self, at: Place, distance: f64, angle: f64) -> Result<Section> {
+        let (e, along, i) = self.frame(at)?;
+        let (a, fa) = self.trace_side(e, along, i, 0, distance)?;
+        // The trace's normal at `a` within the plane, the face's outward normal less its part
+        // along the chain, and its tangent, that turned a quarter about the chain, back toward it.
+        let (_, n) = self.foot_on(fa, a);
+        let Some(normal) = (n - along * n.dot(along)).unit() else {
+            return unsupported("whose face lies square to its section");
+        };
+        let mut back = along.cross(normal);
+        if back.dot(e - a) < 0.0 {
+            back = -back;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let dir = back * cos + normal * (self.side * sin);
+        let w = along.cross(dir);
+        // Square to the chain in side 1's tangent plane, away from side 0's face where the edge is
+        // convex and toward it where concave: the way side 1's trace runs out from the chain.
+        let faces = self.links[i].faces;
+        let (n1, n0) = (
+            outward(self.body, faces[1], e),
+            outward(self.body, faces[0], e),
+        );
+        let Some(mut m) = along.cross(n1).unit() else {
+            return unsupported("along which a face runs square to the edge");
+        };
+        if m.dot(n0) * self.side < 0.0 {
+            m = -m;
+        }
+        // Newton steps on the point, whose rows are the face's normal at its foot, the chain's
+        // tangent and the line's normal in the plane; from where the line meets side 1's tangent
+        // plane at the chain, the answer on a straight edge between planes.
+        let meet = |f: FaceId| -> Result<Point3> {
+            let across = dir.dot(n1);
+            if across.abs() <= tol::ANGULAR {
+                return unsupported("whose bevel does not meet the edge's other face");
+            }
+            let mut q = a + dir * ((e - a).dot(n1) / across);
+            for _ in 0..60 {
+                let (p, nf) = self.foot_on(f, q);
+                let res = [(q - p).dot(nf), (q - e).dot(along), (q - a).dot(w)];
+                let Some(step) = solve3([nf, along, w], res) else {
+                    return unsupported("whose bevel meets a face square to it");
+                };
+                q -= step;
+                if step.norm() <= 1e-3 * tol::LINEAR {
+                    if (q - a).dot(dir) <= tol::LINEAR || (q - e).dot(m) <= tol::LINEAR {
+                        return unsupported("whose bevel does not meet the edge's other face");
+                    }
+                    return Ok(q);
+                }
+            }
+            unsupported("whose contact does not settle")
+        };
+        let (b, fb) = self.side_point(i, 1, meet)?;
         Ok(Section {
             centre: a + (b - e),
             contact: [a, b],
@@ -2089,7 +2189,7 @@ pub(super) fn swept(
     let what = match shape {
         Shape::Ball { .. } => None,
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
-        Shape::Bevel { .. } => Some("a chamfer along a curved edge"),
+        Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
     let made = swept_either(body, picked, shape, from, names, spines);
     match (made, what) {
@@ -2321,6 +2421,15 @@ fn rolled(
     };
     roll.exact = exact_spine(&roll);
     roll.along = along_of(&roll, from)?;
+    // An angled bevel reaches on side 1 as far as the faces' angle takes it: the farthest of its
+    // sections at even steps along the chain, which serves as the section's scale.
+    if let Shape::Angled { .. } = shape {
+        for j in 0..=REACH_STEPS {
+            let sec = roll.raw_section(total * j as f64 / REACH_STEPS as f64, None)?;
+            let (e, ..) = roll.chain_at(total * j as f64 / REACH_STEPS as f64)?;
+            roll.radius = roll.radius.max(sec.contact[1].dist(e));
+        }
+    }
 
     // An open chain's ends, each on the plane of the one other face there.
     let mut ends: Vec<End> = Vec::new();
@@ -3733,6 +3842,104 @@ mod tests {
         assert!((a - b).abs() < 1e-7, "volume {a} against {b}");
         let (a, b) = (measure::area(&cut), measure::area(&run));
         assert!((a - b).abs() < 1e-7, "area {a} against {b}");
+    }
+
+    /// The area of the round of radius `r` = 2 round the vane's foot, from its ball centres'
+    /// path alone. The ball stays 2 from the vane's wall and from the crown, the sphere of radius
+    /// 800 about `O` = (0, 0, c): its centre runs round the wall pushed out 2, the obround 8 wide,
+    /// at 802 from `O`. Its round is a piece of the tube of radius `r` about that path, which
+    /// touches each face along a circle in the plane square to the path; a tube's area element is
+    /// `r·(1 − r·k·u) dθ ds`, for `k` the path's curvature vector and `u` the unit direction
+    /// round it (Gray, Abbena and Salamon, *Modern Differential Geometry of Curves and
+    /// Surfaces*, 2006, §7.6), and over the arc of angle `Δθ` between the contacts, whose unit
+    /// directions `u₀` toward the wall and `u₁` toward the crown are known in closed form,
+    /// `∫ u dθ = 2 sin(Δθ/2)·m`, `m` the arc's middle direction. So the round is
+    /// `∫ r·Δθ − 2r² sin(Δθ/2)·k·m ds` along the path: on each flat run the circle where the plane
+    /// y = ±4 cuts the sphere of radius 802, on each end round the curve where the cylinder of
+    /// radius 4 cuts it, its derivatives in closed form; by 24-point Gauss–Legendre quadrature on
+    /// `panels` panels of each.
+    fn vane_round_area(panels: usize) -> f64 {
+        let (r, big) = (2.0, 802.0);
+        let c = 3.0 - 100.0 * 63f64.sqrt();
+        let o = Point3::new(0.0, 0.0, c);
+        // The integrand at the path's point `p`, its first and second derivatives `d` and `dd`
+        // in some parameter, the wall's contact direction `u0`, and the speed `|d|`.
+        let along = |p: Point3, d: Vec3, dd: Vec3, u0: Vec3| {
+            let speed = d.norm();
+            let t = d / speed;
+            let k = (dd - t * dd.dot(t)) / (speed * speed);
+            let u1 = (o - p) / (p - o).norm();
+            let dtheta = u0.cross(u1).norm().atan2(u0.dot(u1));
+            let m = (u0 + u1) / (u0 + u1).norm();
+            (r * dtheta - 2.0 * r * r * (0.5 * dtheta).sin() * k.dot(m)) * speed
+        };
+        let rule = crate::numeric::gauss(24);
+        let integrate = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+            let h = (b - a) / panels as f64;
+            let mut sum = 0.0;
+            for j in 0..panels {
+                let (lo, hi) = (a + h * j as f64, a + h * (j + 1) as f64);
+                for &(x, w) in rule {
+                    sum += 0.5 * (hi - lo) * w * f(0.5 * (lo + hi) + 0.5 * (hi - lo) * x);
+                }
+            }
+            sum
+        };
+        // A flat run, y = 4: the circle about (0, 4, c) of radius ρ, at the angle α from up.
+        let rho = (big * big - 16.0f64).sqrt();
+        let flat = |a: f64| {
+            let (sa, ca) = a.sin_cos();
+            let p = Point3::new(rho * sa, 4.0, c + rho * ca);
+            let d = Vec3::new(rho * ca, 0.0, -rho * sa);
+            let dd = Vec3::new(-rho * sa, 0.0, -rho * ca);
+            along(p, d, dd, Vec3::new(0.0, -1.0, 0.0))
+        };
+        // An end round about (x0, 0), the centre at the angle φ round it.
+        let end = |x0: f64, f: f64| {
+            let (sf, cf) = f.sin_cos();
+            let q = big * big - x0 * x0 - 16.0 - 8.0 * x0 * cf;
+            let (dq, ddq) = (8.0 * x0 * sf, 8.0 * x0 * cf);
+            let z = q.sqrt();
+            let p = Point3::new(x0 + 4.0 * cf, 4.0 * sf, c + z);
+            let d = Vec3::new(-4.0 * sf, 4.0 * cf, 0.5 * dq / z);
+            let dd = Vec3::new(
+                -4.0 * cf,
+                -4.0 * sf,
+                0.5 * ddq / z - 0.25 * dq * dq / (z * z * z),
+            );
+            along(p, d, dd, Vec3::new(-cf, -sf, 0.0))
+        };
+        let (a0, a1) = ((22.0 / rho).asin(), (88.0 / rho).asin());
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        2.0 * integrate(a0, a1, &flat)
+            + integrate(-half_pi, half_pi, &|f| end(88.0, f))
+            + integrate(half_pi, 3.0 * half_pi, &|f| end(22.0, f))
+    }
+
+    #[test]
+    fn a_vanes_round_cut_or_run_on_at_its_tangent_vertices_holds_the_tubes_area() {
+        // The round round the vane's foot, cut at every vertex and run on through them, against
+        // its area from the ball centres' path alone. Cut at a vertex where the chain's tangents
+        // agree only to within the tolerance, each segment's end section is the ball square to the
+        // next edge, which the next segment starts from: a ball that touches both faces, so a
+        // section of the one true round whichever plane it was found in, shared by both segments.
+        // Taken square to its own edge instead, the segment would end on another ball a little way
+        // along, and the two segments, sewn on one edge between them, would take 9.2e-7 too little.
+        let (q8, q16) = (vane_round_area(8), vane_round_area(16));
+        assert!((q8 - q16).abs() < 1e-13 * q8, "{q8} {q16}");
+        let rounds = |b: &Brep| -> f64 {
+            b.face_ids()
+                .filter(|&f| b.face(f).names.iter().any(|n| n.feature == "round"))
+                .map(|f| measure::face_area(b, f))
+                .sum()
+        };
+        for every_vertex in [true, false] {
+            let a = rounds(&vane(every_vertex));
+            assert!(
+                (a - q8).abs() < 1e-11 * q8,
+                "cut at every vertex {every_vertex}: {a} against {q8}"
+            );
+        }
     }
 
     #[test]

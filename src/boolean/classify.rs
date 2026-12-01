@@ -5,7 +5,7 @@
 
 use super::{
     Op, contact,
-    csi::{ray_surface, signed_distance},
+    csi::{foot, ray_surface, signed_distance},
     domain::{Domain, OnBoundary, Where},
     face_bbox, face_domain,
 };
@@ -123,13 +123,16 @@ pub(crate) fn touching(surface: &Surface, faces: &[(&Domain, Aabb)], p: Point3) 
             // of it for some way, a sliver's wall between two crossings all over, and still
             // stands clear of it by more than rounding: on the side `p` stands on. Only a piece
             // that touches the face without a gap is left to how the two bend.
-            let uv = dom.surface.project(p);
-            let gap = (p - dom.surface.eval(uv.x, uv.y)).dot(dom.outward(uv));
+            // The face's own parameters: a surface of revolution whose meridian crosses its axis
+            // gives the point a pair from the other half too, where its normal is the other way.
+            let uv = dom.own_uv(p);
+            let out = dom.outward(uv);
+            let gap = (p - dom.surface.eval(uv.x, uv.y)).dot(out);
             if gap.abs() > CLEAR {
                 return Some(gap < 0.0);
             }
-            let above = contact::side_of(surface, &dom.surface, p)?;
-            Some(above == dom.reversed)
+            let above = contact::side_of(surface, &dom.surface, p, out)?;
+            Some(!above)
         }
         ([], &[a, b]) => in_wedge(surface, a, b, p),
         _ => None,
@@ -145,8 +148,10 @@ fn in_wedge(
     (b, _): (&Domain, Vec3),
     p: Point3,
 ) -> Option<bool> {
-    let outward = |dom: &Domain| dom.outward(dom.surface.project(p));
-    let (na, nb) = (outward(a), outward(b));
+    // Each face's normal at its own parameters: a surface of revolution whose meridian crosses its
+    // axis gives the point a pair from the other half too, where its normal is the other way.
+    let (ua, ub) = (a.own_uv(p), b.own_uv(p));
+    let (na, nb) = (a.outward(ua), b.outward(ub));
     // The loops keep the material on their left, seen from outside.
     let ta = na.cross(along).unit_or_zero();
     let w = surface.project(p);
@@ -167,8 +172,8 @@ fn in_wedge(
         if clear(s) {
             return Some(s < 0.0);
         }
-        let above = contact::side_of(surface, &dom.surface, p)?;
-        Some(above == dom.reversed)
+        let above = contact::side_of(surface, &dom.surface, p, n)?;
+        Some(!above)
     };
     let into = |d: Vec3| -> Option<bool> {
         let (ia, ib) = (behind(a, na, d)?, behind(b, nb, d)?);
@@ -181,7 +186,11 @@ fn in_wedge(
     // The plane runs into the solid on one side of the edge only. The edge was cut into the piece,
     // so the piece lies on one side, the side of `b`'s surface `p` is on: exact however near the
     // edge, where a piece thinner than twice the tolerance always is.
-    let off = signed_distance(&b.surface, p) * if b.reversed { -1.0 } else { 1.0 };
+    // Signed along `b`'s outward normal: the signed distance reads the natural normal where `foot`
+    // places the point, which on a surface of revolution that covers it twice may be the other
+    // half's, the other way.
+    let f = foot(&b.surface, p);
+    let off = signed_distance(&b.surface, p) * b.surface.normal(f.x, f.y).dot(nb).signum();
     let tilt = across.dot(nb);
     if off.abs() <= 1e-3 * tol::LINEAR || !clear(tilt) {
         return None;

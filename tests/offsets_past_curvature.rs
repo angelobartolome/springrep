@@ -219,6 +219,39 @@ fn an_elliptic_cylinder_shrunk_past_its_bend_meets_itself_in_sharp_edges_every_w
 }
 
 #[test]
+fn an_elliptic_sheet_drawn_in_two_halves_is_thickened_past_its_bend_as_one() {
+    // The side of the elliptic cylinder 5 × 3, two half faces, copied as a sheet and thickened 2.5
+    // behind it, inward: each half's parallel is cut away at its ends, where the swallowtails at
+    // the ends of the long axis sit, so the halves take one slab, the whole ellipse's, trimmed
+    // where its parallel crosses the long axis. The wall is the solid's side thickened inward,
+    // with either kind of corner (the sheet has no crease to round).
+    let (a, b, h, d) = (5.0, 3.0, 10.0, 2.5);
+    let c = elliptic_cylinder(a, b, 0.0, h, &Frame::WORLD);
+    let side = springrep::sheet::from_faces(&c, &extrusions(&c)).unwrap();
+    assert_eq!(side.face_count(), 2);
+    let (section, rim) = shrunk_ellipse(a, b, d);
+    let outer = integral(
+        &|t| Vec2::new(a * t.sin(), b * t.cos()).norm(),
+        &[(0.0, TAU)],
+    );
+    let volume = PI * a * b * h - section * h;
+    let area = (outer + rim) * h + 2.0 * (PI * a * b - section);
+    for corners in [
+        springrep::sheet::Corners::Rounded,
+        springrep::sheet::Corners::Sharp,
+    ] {
+        let started = std::time::Instant::now();
+        let wall = springrep::sheet::thicken(&side, 0.0, d, corners, "wall").unwrap();
+        eprintln!(
+            "measured sheet thickened {corners:?} in {:?}",
+            started.elapsed()
+        );
+        let what = format!("sheet thickened {d} behind, {corners:?}");
+        assert_solid(&what, &wall, volume, area, FIT);
+    }
+}
+
+#[test]
 fn an_elliptic_cylinder_lying_the_other_way_in_a_turned_frame_is_shrunk_the_same() {
     // The ellipse with its long axis along the sketch's y, drawn as an ellipse of major axis 5 turned
     // a quarter turn, on a frame turned and moved off every axis.
@@ -243,6 +276,11 @@ fn line(a: [f64; 2], b: [f64; 2]) -> Segment {
 /// h = −b to ρ = r, round the half ellipse (r + a cos t, b sin t), −π/2 ≤ t ≤ π/2, and back along
 /// h = b: a puck whose rim is an elliptic bead, its least radius of curvature b²/a at its waist.
 fn puck(r: f64, a: f64, b: f64) -> Brep {
+    turned_puck(r, a, b, TAU)
+}
+
+/// [`puck`] turned `turn` about its axis from its sketch plane.
+fn turned_puck(r: f64, a: f64, b: f64, turn: f64) -> Brep {
     let segments = vec![
         NamedSegment::new(line([0.0, -b], [r, -b]), "bottom"),
         NamedSegment::new(
@@ -262,7 +300,7 @@ fn puck(r: f64, a: f64, b: f64) -> Brep {
     let outline = Profile {
         loops: vec![ProfileLoop { segments }],
     };
-    revolve(&outline, &Frame::WORLD, Point3::ZERO, Vec3::Y, TAU, "puck").unwrap()
+    revolve(&outline, &Frame::WORLD, Point3::ZERO, Vec3::Y, turn, "puck").unwrap()
 }
 
 /// The solid turned from the meridian region whose curved boundary is the inner parallel at `d` of
@@ -306,6 +344,209 @@ fn a_puck_with_an_elliptic_bead_shrunk_past_its_bend_turns_a_sharp_waist() {
         let area = side + 2.0 * PI * 16.0;
         assert_solid(&format!("puck shrunk by {d}"), &shrunk, volume, area, FIT);
     }
+}
+
+/// The measures of [`turned_puck`] turned `alpha`, at most a half turn, shrunk by `d`: the points
+/// of the whole puck shrunk (its meridian region `M′` of [`turned_inner`], turned) at least `d`
+/// from each end's half plane. A point at `(ρ, h)` and angle `φ` from the first end lies `ρ sin φ`
+/// from it and `ρ sin(α − φ)` from the other, its foot inside each end's meridian region, so the
+/// part kept at radius `ρ` is the arc `ρ(α − 2 asin(d/ρ))`, from `ρ₀ = d / sin(α/2)` out.
+/// Integrated over `ρ` that is `F(ρ) = [α s²/2 − s² asin(d/s) − d √(s² − d²)]` from `ρ₀` to `ρ`,
+/// and by Green's theorem the volume is `∮ F dh` round `M′`, whose flat ends and axis add nothing;
+/// the area the rim's parallel turns is `∫ ρ(α − 2 asin(d/ρ)) |q′|`, each flat end's `F(r)`, and
+/// each end's face, the points `d` from its half plane and farther from the other's, lies at
+/// `t = ρ cos φ` from `t₀ = d cot(α/2)` to `√(ρ² − d²)`, of area `∮ (√(ρ² − d²) − t₀) dh`.
+fn shrunk_turned_puck(r: f64, a: f64, b: f64, d: f64, alpha: f64) -> (f64, f64) {
+    let q = inner(r, a, b, d);
+    let ranges = if d <= b * b / a {
+        vec![(-FRAC_PI_2, FRAC_PI_2)]
+    } else {
+        let t = crossing(a, b, d);
+        vec![(-FRAC_PI_2, -t), (t, FRAC_PI_2)]
+    };
+    let rho0 = d / (0.5 * alpha).sin();
+    let t0 = d / (0.5 * alpha).tan();
+    let big_f = |rho: f64| {
+        let at = |s: f64| 0.5 * alpha * s * s - s * s * (d / s).asin() - d * (s * s - d * d).sqrt();
+        at(rho) - at(rho0)
+    };
+    // The rim's parallel runs no nearer the axis than the flat ends' rims, at r, past ρ₀.
+    assert!(r > rho0);
+    let volume = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            assert!(p.x >= r - 1e-12);
+            big_f(p.x) * dp.y
+        },
+        &ranges,
+    );
+    let rim = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            p.x * (alpha - 2.0 * (d / p.x).asin()) * dp.norm()
+        },
+        &ranges,
+    );
+    let ends = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            ((p.x * p.x - d * d).sqrt() - t0) * dp.y
+        },
+        &ranges,
+    );
+    (volume, rim + 2.0 * big_f(r) + 2.0 * ends)
+}
+
+#[test]
+fn a_puck_turned_part_of_a_turn_shrunk_past_its_bend_keeps_clear_of_its_ends() {
+    // The puck of the test above turned a half and a quarter turn: its rim's slab is the bead's
+    // trimmed meridian region turned between the two ends' half planes, and the shrunk part keeps
+    // `d` from each end as well.
+    let (r, a, b, d) = (4.0, 5.0, 3.0, 2.5);
+    for alpha in [PI, FRAC_PI_2] {
+        let part = turned_puck(r, a, b, alpha);
+        let (volume, area) = shrunk_turned_puck(r, a, b, d, alpha);
+        let start = std::time::Instant::now();
+        let shrunk = edit::offset(&part, -d, "shrunk").unwrap();
+        eprintln!(
+            "measured puck turned {alpha} shrunk in {:?}",
+            start.elapsed()
+        );
+        let what = format!("puck turned {alpha} shrunk by {d}");
+        assert_solid(&what, &shrunk, volume, area, FIT);
+    }
+}
+
+/// A clamped cubic B-spline's point and first two derivatives at `t`, by de Boor's algorithm on
+/// its control polygon and on its derivatives' polygons, `p(Pᵢ₊₁ − Pᵢ)/(uᵢ₊ₚ₊₁ − uᵢ₊₁)` (C. de
+/// Boor, A Practical Guide to Splines, 1978, ch. X).
+fn spline_at(ctrl: &[Vec2], knots: &[f64], t: f64) -> (Vec2, Vec2, Vec2) {
+    fn de_boor(ctrl: &[Vec2], knots: &[f64], p: usize, t: f64) -> Vec2 {
+        // The span u_k ≤ t < u_{k+1} inside the domain, the last one at its end.
+        let n = ctrl.len();
+        let k = (p..n).rev().find(|&k| knots[k] <= t).unwrap_or(p);
+        let mut d: Vec<Vec2> = (0..=p).map(|j| ctrl[j + k - p]).collect();
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let lo = knots[j + k - p];
+                let a = (t - lo) / (knots[j + 1 + k - r] - lo);
+                d[j] = d[j - 1] * (1.0 - a) + d[j] * a;
+            }
+        }
+        d[p]
+    }
+    let derived = |ctrl: &[Vec2], knots: &[f64], p: usize| -> Vec<Vec2> {
+        (0..ctrl.len() - 1)
+            .map(|i| (ctrl[i + 1] - ctrl[i]) * (p as f64 / (knots[i + p + 1] - knots[i + 1])))
+            .collect()
+    };
+    let first = derived(ctrl, knots, 3);
+    let second = derived(&first, &knots[1..knots.len() - 1], 2);
+    (
+        de_boor(ctrl, knots, 3, t),
+        de_boor(&first, &knots[1..knots.len() - 1], 2, t),
+        de_boor(&second, &knots[2..knots.len() - 2], 1, t),
+    )
+}
+
+#[test]
+fn a_spline_bead_cut_across_its_top_is_shrunk_past_its_bend() {
+    // A puck whose rim is a clamped cubic B-spline bead, its least radius of curvature 1.63 at its
+    // waist h = 0, its top cut off at h = 2.6: the rim is a face on part of its spline meridian.
+    // Shrunk by 2 the bead's parallel is trimmed where it crosses the waist, and runs up to where
+    // it crosses the cut's own parallel h = 0.6; the bottom is the base's parallel h = −1, which
+    // the bead's meets tangentially at ρ = 4.
+    let ctrl = [
+        Vec2::new(4.0, -3.0),
+        Vec2::new(7.0, -3.0),
+        Vec2::new(9.5, -1.2),
+        Vec2::new(9.5, 1.2),
+        Vec2::new(7.0, 3.0),
+        Vec2::new(4.0, 3.0),
+    ];
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    let spline = springrep::geom::BSpline::new(
+        3,
+        knots.to_vec(),
+        ctrl.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect(),
+    )
+    .unwrap();
+    let segments = vec![
+        NamedSegment::new(line([0.0, -3.0], [4.0, -3.0]), "bottom"),
+        NamedSegment::new(
+            Segment::Spline {
+                curve: spline,
+                reversed: false,
+            },
+            "rim",
+        ),
+        NamedSegment::new(line([4.0, 3.0], [0.0, 3.0]), "top"),
+        NamedSegment::new(line([0.0, 3.0], [0.0, -3.0]), "axis"),
+    ];
+    let outline = Profile {
+        loops: vec![ProfileLoop { segments }],
+    };
+    let whole = revolve(&outline, &Frame::WORLD, Point3::ZERO, Vec3::Y, TAU, "bead").unwrap();
+    let (cut, d) = (2.6, 2.0);
+    let above = springrep::primitive::block(
+        &Frame::new(Point3::new(-20.0, cut, 20.0), Vec3::Y, Vec3::X).unwrap(),
+        Vec3::new(40.0, 40.0, 5.0),
+        "cap",
+    )
+    .unwrap();
+    let part = springrep::boolean::difference(&whole, &above).unwrap();
+    // The bead runs counter-clockwise round the meridian region; its parallel inside is
+    // `p + d·n`, `n` its unit left normal, and `q′ = p′·(1 − d·k)`.
+    let q = |t: f64| {
+        let (p, dp, ddp) = spline_at(&ctrl, &knots, t);
+        let n = dp.perp() * (1.0 / dp.norm());
+        let k = n.dot(ddp) / dp.dot(dp);
+        (p + n * d, dp * (1.0 - d * k))
+    };
+    // Where the parallel's h is `h`, by bisection on [lo, hi] closed by Newton's method.
+    let at_height = |h: f64, (mut lo, mut hi): (f64, f64)| {
+        let up = q(lo).0.y < h;
+        assert!(up != (q(hi).0.y < h), "no height {h} to find");
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if (q(mid).0.y < h) == up {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..8 {
+            let (p, dp) = q(t);
+            t -= (p.y - h) / dp.y;
+        }
+        assert!((q(t).0.y - h).abs() <= 1e-13);
+        t
+    };
+    // The spline is symmetric across h = 0 under t ↦ 3 − t, so the parallel's two runs either side
+    // of the waist cross on it: below the waist the run that rises to h = 0 before t = 1.5, where
+    // the parallel turns back (its cusps lie either side of the waist, past t = 1.1).
+    let waist = at_height(0.0, (1.0, 1.4));
+    let top = at_height(cut - d, (2.0, 3.0));
+    let ranges = [(0.0, 1.0), (1.0, waist), (3.0 - waist, 2.0), (2.0, top)];
+    let volume = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            PI * p.x * p.x * dp.y
+        },
+        &ranges,
+    );
+    let rho_top = q(top).0.x;
+    let area = integral(
+        &|t| {
+            let (p, dp) = q(t);
+            TAU * p.x * dp.norm()
+        },
+        &ranges,
+    ) + PI * 16.0
+        + PI * rho_top * rho_top;
+    let shrunk = edit::offset(&part, -d, "shrunk").unwrap();
+    assert_solid("spline bead shrunk by 2", &shrunk, volume, area, FIT);
 }
 
 #[test]
@@ -694,4 +935,171 @@ fn an_arch_whose_legs_offsets_cross_is_shrunk_to_its_trimmed_parallel() {
     let skin = integral(&|t| TAU * off(q(t)).x * dq(t).norm(), &ranges);
     let shrunk = edit::offset(&ring, -d, "shrunk").unwrap();
     assert_solid("arched ring shrunk by 2.5", &shrunk, volume, skin, FIT);
+}
+
+/// The tower's spline, right to left along the top of its base: straight along h = 0 from
+/// (14, 0), up a leg into a round head, down the other leg 2 or so from the first at its foot, and
+/// straight again to (−14, 0). Its knots crowd the tower into the parameters 0.503 to 0.56.
+const TOWER: [(f64, f64); 13] = [
+    (14.0, 0.0),
+    (10.0, 0.0),
+    (6.0, 0.0),
+    (3.0, 0.0),
+    (1.6, 0.6),
+    (5.5, 9.0),
+    (0.0, 12.5),
+    (-5.5, 9.0),
+    (-1.6, 0.6),
+    (-3.0, 0.0),
+    (-6.0, 0.0),
+    (-10.0, 0.0),
+    (-14.0, 0.0),
+];
+
+const TOWER_KNOTS: [f64; 17] = [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.25,
+    0.502_929_687_5,
+    0.511_718_75,
+    0.521_484_375,
+    0.531_25,
+    0.541_015_625,
+    0.550_781_25,
+    0.559_570_312_5,
+    0.8125,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+];
+
+#[test]
+fn a_tower_whose_legs_offsets_cross_within_a_sixteenth_of_its_spline_is_shrunk_to_two_parts() {
+    // A base 28 × 8 whose top is one cubic B-spline face with a tower on it: the tower's legs stand
+    // about 2 apart at their feet and its head's least radius of curvature is 3.36. Shrunk by 2.5
+    // nothing folds, but the parallels of the two legs cross each other twice, above and below
+    // their feet: the head is left as a part of its own, the base below meets itself in a sharp
+    // edge, and the lens between the crossings is gone. Both crossings lie within the sixteenth of
+    // the spline's parameters from 1/2 to 9/16, which halving the face's stretch four times did
+    // not part; it is cut between each crossing's two parameters instead.
+    let ctrl: Vec<Vec2> = TOWER.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let spline = springrep::geom::BSpline::new(
+        3,
+        TOWER_KNOTS.to_vec(),
+        ctrl.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect(),
+    )
+    .unwrap();
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(line([-14.0, -8.0], [14.0, -8.0]), "bottom"),
+                NamedSegment::new(line([14.0, -8.0], [14.0, 0.0]), "right"),
+                NamedSegment::new(
+                    Segment::Spline {
+                        curve: spline,
+                        reversed: false,
+                    },
+                    "top",
+                ),
+                NamedSegment::new(line([-14.0, 0.0], [-14.0, -8.0]), "left"),
+            ],
+        }],
+    };
+    let (h, d) = (10.0, 2.5);
+    let tower = extrude(&outline, &Frame::WORLD, h, "tower").unwrap();
+    // The spline runs counter-clockwise round the base; its parallel inside is `p + d·n`, `n` its
+    // unit left normal, and `q′ = p′·(1 − d·k)`.
+    let q = |t: f64| {
+        let (p, dp, ddp) = spline_at(&ctrl, &TOWER_KNOTS, t);
+        let n = dp.perp() * (1.0 / dp.norm());
+        let k = n.dot(ddp) / dp.dot(dp);
+        (p + n * d, dp * (1.0 - d * k))
+    };
+    // Where the parallel's x is `x`, by bisection on [lo, hi] closed by Newton's method.
+    let at_x = |x: f64, (mut lo, mut hi): (f64, f64)| {
+        let below = q(lo).0.x < x;
+        assert!(below != (q(hi).0.x < x), "no x = {x} to find");
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if (q(mid).0.x < x) == below {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..8 {
+            let (p, dp) = q(t);
+            t -= (p.x - x) / dp.x;
+        }
+        assert!((q(t).0.x - x).abs() <= 1e-12);
+        t
+    };
+    // The mirror image of parameter `t`; the legs' parallels cross on x = 0, at `t` and its mirror.
+    // Where the legs' parallels cross, `q(a) = q(b)`, by Newton's method on the two parameters
+    // from starts read off a plot of the parallel: `q′(a)·Δa − q′(b)·Δb = q(b) − q(a)`.
+    let crossing = |(mut a, mut b): (f64, f64)| {
+        for _ in 0..30 {
+            let ((pa, da), (pb, db)) = (q(a), q(b));
+            let f = pb - pa;
+            let det = da.cross(-db);
+            (a, b) = (a + f.cross(-db) / det, b + da.cross(f) / det);
+        }
+        let apart = q(a).0.dist(q(b).0);
+        assert!(apart <= 1e-12, "Newton's method did not close: {apart}");
+        (a, b)
+    };
+    let low = crossing((0.504, 0.5585));
+    let high = crossing((0.512, 0.5503));
+    assert!(
+        q(low.0).0.y < 0.0 && q(high.0).0.y > 2.5 && high.0 > low.0 && high.1 < low.1,
+        "the crossings either side of the feet, one inside the other"
+    );
+    // Both crossings' parameters lie in the sixteenth [1/2, 9/16] of the spline's.
+    for t in [low.0, low.1, high.0, high.1] {
+        assert!((t * 16.0).floor() == 8.0, "{t}");
+    }
+    // The base's shrunk corners are where the straight runs' parallel h = −2.5 meets the sides'.
+    let start = at_x(11.5, (0.0, 0.25));
+    let end = at_x(-11.5, (0.8125, 1.0));
+    // Each run between knots, where the parallel's derivative has a kink, integrated apart.
+    let runs = |a: f64, b: f64| -> Vec<(f64, f64)> {
+        let mut cuts = vec![a];
+        cuts.extend(TOWER_KNOTS.iter().copied().filter(|&k| k > a && k < b));
+        cuts.push(b);
+        cuts.dedup();
+        cuts.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let mut base = runs(start, low.0);
+    base.extend(runs(low.1, end));
+    let head = runs(high.0, high.1);
+    let green = |ranges: &[(f64, f64)]| {
+        integral(
+            &|t| {
+                let (p, dp) = q(t);
+                0.5 * p.cross(dp)
+            },
+            ranges,
+        )
+    };
+    let length = |ranges: &[(f64, f64)]| integral(&|t| q(t).1.norm(), ranges);
+    // The base's straight sides: the bottom's parallel from (−11.5, −5.5) to (11.5, −5.5), the
+    // right's up to (11.5, −2.5), the left's down from (−11.5, −2.5): ½∮(x dy − y dx) along them.
+    let sides = 0.5 * (23.0 * 5.5) + 0.5 * (11.5 * 3.0) + 0.5 * (11.5 * 3.0);
+    let section = green(&base) + sides + green(&head);
+    let rim = length(&base) + 23.0 + 3.0 + 3.0 + length(&head);
+    let tall = h - 2.0 * d;
+    let (volume, area) = (section * tall, 2.0 * section + rim * tall);
+    let started = std::time::Instant::now();
+    let shrunk = edit::offset(&tower, -d, "shrunk").unwrap();
+    eprintln!("measured tower shrunk in {:?}", started.elapsed());
+    assert_eq!(
+        shrunk.solid_ids().count(),
+        2,
+        "the head apart from the base"
+    );
+    assert_solid("tower shrunk by 2.5", &shrunk, volume, area, FIT);
 }

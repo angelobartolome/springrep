@@ -1746,14 +1746,21 @@ tangentially needs no ball. Each piece is exact:
   parallel's arcs between their crossings on the long axis, which meet there in a sharp edge. A
   face on a stretch of a plane curve, open or closed, bounded by two copies of the stretch and the
   lines its ends sweep, sweeps the region between the stretch, its parallel and the normals at its
-  ends, the parallel trimmed the same way; one whose parallel is cut away at an end of the stretch
-  is refused;
+  ends, the parallel trimmed the same way. One whose parallel is cut away at an end of the stretch
+  (a half of an ellipse, ending where its swallowtail sits) is refused on its own: the points
+  within `d` of it there lie on both sides of its end's normal, so neither that line nor the
+  parallel's own crossing bounds them, and only the curve beyond the end trims it. Faces that run
+  round a closed curve between them take one slab, trimmed as a whole, below;
 - a face of a surface of revolution whose meridian lies in a half plane bounded by its axis,
   turned a whole turn between parallels (and poles), sweeps the region in that half plane between
   the meridian's stretch, its parallel at `d` and the normals at the stretch's ends, trimmed as an
   extrusion's is, turned a whole turn: a turned part with an elliptic bead shrunk past the bead's
-  curvature, or a groove grown past its own, meets itself in a sharp circular edge. One whose
-  region reaches past the axis is refused;
+  curvature, or a groove grown past its own, meets itself in a sharp circular edge. A face turned
+  part of a turn, between two meridians as well, sweeps that region turned from one meridian to
+  the other, bounded by their half planes, since the surface's normals lie in its meridian half
+  planes. A face on part of a spline meridian (or curve) is drawn on that stretch of it, cut out
+  exactly by knot insertion (Piegl and Tiller 1997, §5.2). One whose region reaches past the axis
+  is refused;
 - a line edge's tube is a cylinder, and a circle's the disk of radius `d` turned along it, clipped
   at its axis where `d` passes the circle's radius;
 - a corner's ball is a sphere.
@@ -1849,8 +1856,12 @@ a neck), though nowhere past its bend, would be moved onto a surface that runs t
 the checker does not find: its curve's parallel is tested for such crossings over the faces' own
 stretch (round the whole period of a closed curve), and such a move goes the slab way too
 (`offsetting a face whose offset crosses itself`). There the region a stretch sweeps overlaps
-itself, so its slab is the union of the slabs of its halves, halved until none crosses itself so;
-each half is drawn exactly, a rational Bézier span cut by de Casteljau's algorithm (Farin 2002).
+itself, so its slab is the union of the slabs of its pieces, cut so that no piece holds both
+parameters of any crossing: each crossing's two parameters bound an interval the cuts must part,
+and the fewest cuts that do, each in the middle of what the intervals it parts share, are found
+greedily by the intervals' far ends. A piece's crossings are some of the whole's, so none is left,
+which each piece's own finer samples confirm. Each piece is drawn exactly, a rational Bézier span
+cut by de Casteljau's algorithm (Farin 2002), a spline's stretch by knot insertion.
 
 The cusps of the parallel `q = p + d·n`, whose derivative is `p′·(1 − d·k)`, are the roots of
 `d·k − 1` on the curve's exact curvature, bracketed between samples (and about each sampled peak
@@ -1873,7 +1884,10 @@ out at a concave one) or tangentially. Faces moved by one distance on one closed
 run round its whole curve between them (an ellipse drawn in two halves) take one slab, trimmed as
 a whole. The slab's side lies on the face that stays only as far as that face reaches: where the
 edge carried along the moved face's normal leaves it (a step raised past the top its riser ends
-at), the face has passed the face it meets, and the move is refused as invalid input.
+at), the face has passed the face it meets, and the move is refused as invalid input. But where
+every edge of that face's loop is on a face moved by the same distance (a hole's wall, a band
+round a plane's outline), the loop moves as a whole, and the face grows or shrinks to meet it:
+an edge carried off the face across that loop, its strip never over the face, has not passed it.
 
 ### Faces taken out
 
@@ -1984,6 +1998,8 @@ two sides are united along the sheet.
 - **Rounded.** One side thickened by `d` is the points within `d` of the sheet on that side, the
   union of a piece for each face, crease and corner (Rossignac and Requicha 1986)
   ([`sheet/near.rs`](../src/sheet/near.rs)): each face's slab ([Growing a solid](#growing-a-solid)),
+  one for the faces on one closed extrusion that run round its whole curve between them, as a
+  solid's take, so an ellipse drawn in two halves is thickened past its bend as a whole,
   or on a surface of revolution, a ruled surface or a B-spline surface the slab sewn from the face,
   the face moved onto its fitted offset and the walls its edges sweep along the normals
   ([`sheet/slab.rs`](../src/sheet/slab.rs));

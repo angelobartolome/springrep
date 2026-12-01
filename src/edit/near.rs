@@ -39,7 +39,7 @@ pub(crate) fn slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> 
 }
 
 /// The slabs of faces `fs` of `s` moved `by`: one for each face ([`slab`]), but one for each set
-/// of faces on one closed extrusion that runs round its whole curve between them, whose slab past
+/// of faces on one closed extrusion that run round its whole curve between them, whose slab past
 /// the curve's radius of curvature is trimmed only as a whole ([`extruded_slab_of`]). Each slab's
 /// faces are named as all the faces it is of.
 pub(crate) fn slabs(
@@ -48,6 +48,36 @@ pub(crate) fn slabs(
     by: f64,
     feature: &str,
 ) -> Result<Vec<Brep>> {
+    let mut out = Vec::new();
+    for g in slab_groups(s, fs) {
+        if g.len() == 1 {
+            out.push(slab(s, g[0], by, feature)?);
+            continue;
+        }
+        // Faces that do not make one band round the curve (bands stacked along it) take a slab
+        // each, where each has one.
+        let mut b = match group_slab_of(s, &g, by, feature) {
+            Ok(b) => b,
+            Err(e) => {
+                for &f in &g {
+                    out.push(slab(s, f, by, feature).map_err(|_| e.clone())?);
+                }
+                continue;
+            }
+        };
+        let names: BTreeSet<FaceName> = g.iter().flat_map(|&f| s.face(f).names.clone()).collect();
+        for h in b.face_ids().collect::<Vec<_>>() {
+            b.set_face_names(h, names.clone());
+        }
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Faces `fs` of `s` in the sets that take one slab between them: the faces on one closed
+/// extrusion, facing one way, together (an ellipse drawn in two halves), whose parallel past the
+/// curve's radius of curvature is trimmed only as a whole; every other face alone.
+pub(crate) fn slab_groups(s: &Brep, fs: impl IntoIterator<Item = FaceId>) -> Vec<Vec<FaceId>> {
     let mut groups: Vec<Vec<FaceId>> = Vec::new();
     for f in fs {
         let face = s.face(f);
@@ -61,20 +91,17 @@ pub(crate) fn slabs(
             None => groups.push(vec![f]),
         }
     }
-    let mut out = Vec::new();
-    for g in groups {
-        if g.len() == 1 {
-            out.push(slab(s, g[0], by, feature)?);
-            continue;
-        }
-        let mut b = extruded_slab_of(s, &g, by, feature)?;
-        let names: BTreeSet<FaceName> = g.iter().flat_map(|&f| s.face(f).names.clone()).collect();
-        for h in b.face_ids().collect::<Vec<_>>() {
-            b.set_face_names(h, names.clone());
-        }
-        out.push(b);
+    groups
+}
+
+/// The slab of a set of faces [`slab_groups`] gives, its faces named as the pieces it is built
+/// from name them: [`slab_of`] for one face, [`extruded_slab_of`] for faces on one closed
+/// extrusion.
+pub(crate) fn group_slab_of(s: &Brep, g: &[FaceId], by: f64, feature: &str) -> Result<Brep> {
+    match g {
+        [f] => slab_of(s, *f, by, feature),
+        _ => extruded_slab_of(s, g, by, feature),
     }
-    Ok(out)
 }
 
 /// [`slab`] with the faces named as the pieces it is built from name them.
@@ -171,6 +198,34 @@ fn segment_on(fr: &Frame, curve: &Curve, (t0, t1): (f64, f64)) -> Result<Segment
         {
             Segment::Spline {
                 curve: b.transformed(&fr.to_transform().inverse()),
+                reversed: t1 < t0,
+            }
+        }
+        // Part of a spline, within one period of a closed one: that stretch cut out exactly, its
+        // ends' knots raised to the degree by knot insertion (Piegl and Tiller, The NURBS Book,
+        // 2nd ed., §5.2 and §5.3).
+        Curve::BSpline(b) => {
+            let (lo, hi) = b.domain();
+            let (mut a, mut z) = (t0.min(t1), t0.max(t1));
+            if let Some(p) = b.period() {
+                let k = ((a - lo) / p + 1e-12).floor() * p;
+                (a, z) = (a - k, z - k);
+            }
+            let slack = 1e-12 * (hi - lo);
+            if a < lo - slack || z > hi + slack || z - a <= slack {
+                return unsupported("the slab of a face on a stretch of a spline across its seam");
+            }
+            let pts: Vec<[f64; 4]> = b
+                .control_points()
+                .iter()
+                .map(|c| [c.x, c.y, c.z, 1.0])
+                .collect();
+            let (knots, pts) =
+                crate::geom::spline_piece(b.degree(), b.knots(), &pts, (a.max(lo), z.min(hi)));
+            let ctrl = pts.iter().map(|h| Vec3::new(h[0], h[1], h[2])).collect();
+            Segment::Spline {
+                curve: crate::geom::BSpline::new(b.degree(), knots, ctrl)?
+                    .transformed(&fr.to_transform().inverse()),
                 reversed: t1 < t0,
             }
         }
@@ -462,25 +517,17 @@ fn open_extruded_slab(
         closed: false,
         breaks: &breaks,
     };
-    let crosses =
-        |(a, b): (f64, f64)| parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false);
     // Where distant parts of the stretch come within `d` of each other (an arch's legs moved
     // together), the parallel crosses a distant part of itself and the region the stretch sweeps
-    // overlaps itself: the slab is then the union of the slabs of the stretch's halves, halved
-    // until no half's parallel crosses itself so. Each half is drawn exactly, a Bézier span by de
-    // Casteljau's subdivision (Farin 2002, §4.6).
-    let ranges = halved(ua, ub, |a, b| crosses((a, b)))?;
+    // overlaps itself: the slab is then the union of the slabs of the pieces of the stretch cut
+    // between the parameters of each such crossing. Each piece is drawn exactly, a Bézier span by
+    // de Casteljau's subdivision (Farin 2002, §4.6), a spline's by knot insertion.
+    let ranges = parted(ua, ub, stretch_of, side, d)?;
     let mut parts = Vec::new();
     for &(a, b) in &ranges {
         let folds =
             (0..=1024).any(|k| d * parallel(a + (b - a) * k as f64 / 1024.0).1 >= 1.0 - 1e-6);
-        let whole = (a - u0).abs() <= 1e-12 * (u1 - u0) && (b - u1).abs() <= 1e-12 * (u1 - u0);
-        let stretch = match curve {
-            Curve::BSpline(_) if !whole => {
-                return unsupported("the slab of an extrusion face on part of a spline");
-            }
-            _ => segment_on(&fr, curve, (a, b))?,
-        };
+        let stretch = segment_on(&fr, curve, (a, b))?;
         let at = |u: f64| {
             let q = parallel(u).0;
             Point3::new(q.x, q.y, 0.0)
@@ -565,11 +612,14 @@ fn bezier_part(ctrl: &[Point3], weights: &[f64], s0: f64, s1: f64) -> (Vec<Point
 }
 
 /// A face of a surface of revolution's slab, where its turned curve lies in a half plane bounded
-/// by its axis and the face turns a whole turn between parallels about the axis (and poles): the
-/// region in that half plane between the meridian's stretch, its parallel at `by` along its normal
-/// and the normals at the stretch's ends, turned a whole turn. Past the meridian's radius of
-/// curvature its parallel loops over itself and is trimmed where it crosses itself (Farouki and
-/// Neff 1990), as an extrusion's is. A region reaching past the axis is refused.
+/// by its axis and the face turns a whole turn between parallels about the axis (and poles), or
+/// part of a turn between two meridians as well: the region in that half plane between the
+/// meridian's stretch, its parallel at `by` along its normal and the normals at the stretch's
+/// ends, turned as the face turns. The surface's normals lie in its meridian half planes, so a
+/// part of a turn sweeps only the points between its two meridians' half planes, which bound the
+/// slab. Past the meridian's radius of curvature its parallel loops over itself and is trimmed
+/// where it crosses itself (Farouki and Neff 1990), as an extrusion's is. A region reaching past
+/// the axis is refused.
 fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     let face = s.face(f);
     let surface = &face.surface;
@@ -583,16 +633,44 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         return unsupported("the slab of a revolution about no direction");
     };
     let curve = &r.curve;
-    // The face's stretch of the meridian, and a whole turn of it.
+    // The face's stretch of the meridian, and the turn it makes: a whole one, or from the
+    // meridian at angle `lo.x` round to the one at `hi.x`.
     let (lo, hi) = super::tweak::face_params(s, f);
     let (v0, v1) = (lo.y, hi.y);
-    if surface
-        .u_period()
-        .is_none_or(|p| hi.x - lo.x < p - 1e-9 * p)
-        || v1 - v0 <= 0.0
-    {
-        return unsupported("the slab of a face of revolution turned less than a whole turn");
+    let Some(period) = surface.u_period() else {
+        return unsupported("the slab of a face of revolution with no period round its axis");
+    };
+    if v1 - v0 <= 0.0 || hi.x - lo.x <= 0.0 {
+        return unsupported("the slab of a face of revolution with no extent");
     }
+    let whole = hi.x - lo.x >= period - 1e-9 * period;
+    let (from, turn) = if whole {
+        (0.0, TAU)
+    } else {
+        (lo.x, hi.x - lo.x)
+    };
+    // The meridian half planes a part of a turn runs between, each by its unit normal: the
+    // direction the turn sweeps there.
+    let meridians: Vec<Vec3> = if whole {
+        Vec::new()
+    } else {
+        [lo.x, hi.x]
+            .iter()
+            .map(|&u| {
+                let (_, du, _) = surface.d1(u, 0.5 * (v0 + v1));
+                du.unit().unwrap_or(Vec3::ZERO)
+            })
+            .collect()
+    };
+    let on_meridian = |c: &Curve, (t0, t1): (f64, f64)| {
+        meridians.iter().any(|&m| {
+            m != Vec3::ZERO
+                && (0..=4).all(|k| {
+                    let p = c.eval(t0 + (t1 - t0) * k as f64 / 4.0);
+                    (p - r.origin).dot(m).abs() <= tol::LINEAR
+                })
+        })
+    };
     let mut uses: HashMap<EdgeId, usize> = HashMap::new();
     for &lp in &face.loops {
         for &c in &s.lp(lp).coedges {
@@ -600,15 +678,18 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         }
     }
     for (&e, &n) in &uses {
-        match &s.edge(e).curve {
+        let x = s.edge(e);
+        match &x.curve {
             None => {}
             Some(_) if n == 2 => {}
             Some(Curve::Circle(c))
                 if c.frame.z.cross(axis).norm() <= tol::ANGULAR
                     && (c.frame.origin - r.origin).cross(axis).norm() <= tol::LINEAR => {}
+            Some(c) if on_meridian(c, x.range) => {}
             Some(_) => {
                 return unsupported(
-                    "the slab of a face of revolution bounded by other than its parallels",
+                    "the slab of a face of revolution bounded by other than its parallels and \
+                     two meridians",
                 );
             }
         }
@@ -626,6 +707,10 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         return unsupported("the slab of a revolution whose meridian lies on its axis");
     };
     let plane = Frame::new(r.origin, radial.cross(axis), radial)?;
+    // The half plane the turn starts from, where the profile drawn in `plane` is placed: a point
+    // the turn carries past the axis lies outside a part of a turn, but that is refused below.
+    let starts = crate::math::Transform::rotation(r.origin, axis, from).vector(radial);
+    let start = Frame::new(r.origin, starts.cross(axis), starts)?;
     let flat = |v: Vec3| {
         let l = plane.dir_to_local(v);
         Vec2::new(l.x, l.y)
@@ -647,6 +732,9 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
     let Some(uv) = dom.interior_point() else {
         return unsupported("the slab of a face with no inside");
     };
+    if !whole && !(uv.x > lo.x && uv.x < hi.x) {
+        return unsupported("the slab of part of a turn whose inside lies off its meridians");
+    }
     let p = surface.eval(uv.x, uv.y);
     let n3 = surface.normal(uv.x, uv.y) * if face.reversed { -1.0 } else { 1.0 };
     let Some(out) = off(p).unit() else {
@@ -664,10 +752,8 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         breaks: &breaks,
     };
     // Where distant parts of the meridian come within `d` of each other the region it sweeps
-    // overlaps itself, and the slab is the union of its halves' slabs, as an extrusion's is.
-    let ranges = halved(v0, v1, |a, b| {
-        parallel::crosses_far(&stretch_of(a, b), side, d).unwrap_or(false)
-    })?;
+    // overlaps itself, and the slab is the union of its pieces' slabs, as an extrusion's is.
+    let ranges = parted(v0, v1, stretch_of, side, d)?;
     let mut parts = Vec::new();
     for &(v0, v1) in &ranges {
         let stretch = stretch_of(v0, v1);
@@ -684,17 +770,7 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
         {
             return unsupported("the slab of a face of revolution carried past its axis");
         }
-        let own = match curve {
-            Curve::BSpline(b)
-                if {
-                    let (lo, hi) = b.domain();
-                    (v0 - lo).abs() > 1e-9 * (hi - lo) || (v1 - hi).abs() > 1e-9 * (hi - lo)
-                } =>
-            {
-                return unsupported("the slab of a face of revolution on part of a spline");
-            }
-            _ => segment_on(&plane, curve, (v0, v1))?,
-        };
+        let own = segment_on(&plane, curve, (v0, v1))?;
         let line = |a: Vec2, b: Vec2| NamedSegment::new(Segment::Line { a, b }, "slab");
         let ends = |v: f64| (eval(v).0, stretch.parallel(v, side, d).0);
         let mut segments = vec![NamedSegment::new(own, "slab")];
@@ -716,37 +792,61 @@ fn revolved_slab(s: &Brep, f: FaceId, by: f64, feature: &str) -> Result<Brep> {
             &Profile {
                 loops: vec![ProfileLoop { segments }],
             },
-            &plane,
+            &start,
             r.origin,
             axis,
-            TAU,
+            turn,
             feature,
         )?);
     }
     union_of(parts)
 }
 
-/// `(t0, t1)` halved, and each half halved again, up to four times, while `crosses` says its
-/// parallel crosses a distant part of itself; an error where a piece still does.
-fn halved(t0: f64, t1: f64, crosses: impl Fn(f64, f64) -> bool) -> Result<Vec<(f64, f64)>> {
-    let mut ranges = vec![(t0, t1)];
-    for _ in 0..4 {
-        if !ranges.iter().any(|&(a, b)| crosses(a, b)) {
-            return Ok(ranges);
-        }
-        ranges = ranges
-            .into_iter()
-            .flat_map(|(a, b)| {
-                if crosses(a, b) {
-                    let m = 0.5 * (a + b);
-                    vec![(a, m), (m, b)]
-                } else {
-                    vec![(a, b)]
-                }
-            })
-            .collect();
+/// `(t0, t1)` cut where the parallel of the stretch `stretch_of` gives over it crosses a distant
+/// part of itself, so that no piece holds both parameters of any such crossing: each crossing
+/// `(a, b)` is a parameter interval the cuts must part, and the fewest cuts that part them all are
+/// found greedily, the intervals taken by their far ends as in scheduling them (Kleinberg and
+/// Tardos, Algorithm Design, 2006, §4.1), each cut in the middle of the stretch the intervals it
+/// parts share. A piece's crossings are some of the whole's, all parted, so no piece crosses itself
+/// so; that is checked on each piece's own, finer samples, and an error where one still does.
+fn parted<'a>(
+    t0: f64,
+    t1: f64,
+    stretch_of: impl Fn(f64, f64) -> parallel::Stretch<'a>,
+    side: f64,
+    d: f64,
+) -> Result<Vec<(f64, f64)>> {
+    // A crossing not closed by Newton's method is taken as none, as the fit's own test takes it.
+    let pairs =
+        |a: f64, b: f64| parallel::far_pairs(&stretch_of(a, b), side, d).unwrap_or_default();
+    let mut intervals = pairs(t0, t1);
+    if intervals.is_empty() {
+        return Ok(vec![(t0, t1)]);
     }
-    if ranges.iter().any(|&(a, b)| crosses(a, b)) {
+    intervals.sort_by(|x, y| x.1.total_cmp(&y.1));
+    let mut cuts = Vec::new();
+    let mut group: Option<(f64, f64)> = None;
+    for (a, b) in intervals {
+        group = match group {
+            Some((lo, hi)) if a < hi => Some((lo.max(a), hi)),
+            Some((lo, hi)) => {
+                cuts.push(0.5 * (lo + hi));
+                Some((a, b))
+            }
+            None => Some((a, b)),
+        };
+    }
+    if let Some((lo, hi)) = group {
+        cuts.push(0.5 * (lo + hi));
+    }
+    let mut ranges = Vec::new();
+    let mut at = t0;
+    for c in cuts {
+        ranges.push((at, c));
+        at = c;
+    }
+    ranges.push((at, t1));
+    if ranges.iter().any(|&(a, b)| !pairs(a, b).is_empty()) {
         return unsupported("the slab of a face whose parallel crosses a distant part of itself");
     }
     Ok(ranges)

@@ -84,7 +84,8 @@ impl Codec for PCurve {
 /// its loops are clean, and what a boolean reads from its trims. A boolean takes those trims from
 /// the memo rather than working them out again, so a state read back must carry them, and share
 /// each memo among the faces that shared it, to build what the state in memory would have. What
-/// names other memos by their process-local ids is left out: it only spares the checker work.
+/// names other memos, by their process-local ids or by a hold on them, is left out: it only spares
+/// the checker and the booleans work.
 fn put_memo(m: &Arc<FaceMemo>, w: &mut Writer) {
     let at = Arc::as_ptr(m) as usize;
     if let Some(&i) = w.1.get(&at) {
@@ -218,6 +219,7 @@ impl Brep {
     /// variant, so no two contents give the same bytes; [`Codec`] reads every value back as it
     /// was (`codec::tests`), so the bytes hold all of each value. An edge's uses are worked out
     /// from its coedges.
+    #[cfg(test)]
     pub(crate) fn content(&self) -> Vec<u8> {
         let Brep {
             vertices,

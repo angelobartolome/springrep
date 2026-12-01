@@ -14,7 +14,8 @@ use crate::{
 /// a part built by many features measures and samples each face once rather than once a feature.
 #[derive(Debug)]
 pub(crate) struct FaceMemo {
-    /// Names this memo, and so one face's geometry, for as long as the process runs.
+    /// Names this memo, and so one face's geometry, for as long as the process runs: no two memos
+    /// are given one id.
     pub id: u64,
     pub volume: OnceLock<FaceVolume>,
     /// Each coedge's edge range and sense, loop by loop, of the first face the memo was handed
@@ -46,10 +47,16 @@ pub(crate) struct FaceMemo {
     /// The memos of faces sharing edges with this one that the checker found meeting it nowhere
     /// else, each with a hash of which coedges of the two the shared edges are.
     pub beside: Mutex<HashSet<(u64, u64)>>,
+    /// What a boolean traced this face's surface to meet another face's in, by that face's memo
+    /// (see [`crate::boolean::ssi::Meetings`]): for the builder alone, never read by the checker.
+    pub meetings: Mutex<crate::boolean::ssi::Meetings>,
 }
 
 impl Default for FaceMemo {
     fn default() -> FaceMemo {
+        // The count that names each memo: it holds nothing about any input, only how many memos
+        // the process has made, and no answer is read from it. It only grows, so an id is never
+        // given twice, and the checker's sets keyed by other memos' ids rely on that.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         FaceMemo {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -66,6 +73,7 @@ impl Default for FaceMemo {
             apart: Mutex::new(HashSet::default()),
             clear: Mutex::new(HashSet::default()),
             beside: Mutex::new(HashSet::default()),
+            meetings: Mutex::default(),
         }
     }
 }
@@ -174,11 +182,16 @@ pub(crate) struct ArenaMemo {
     pub seed: OnceLock<Result<Arc<SeedMesh>>>,
     /// That mesh's triangles and the tree over them, for rays.
     pub rays: OnceLock<Result<Arc<crate::rays::Seeds>>>,
+    /// Each face's trimmed domain, for rays, made when a ray or a point first asks about the face.
+    pub domains: OnceLock<Box<[OnceLock<crate::boolean::domain::Frozen>]>>,
     /// The mesh pieces of every solid, and of every face, for distances.
     pub solids: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     pub faces: OnceLock<Result<Arc<crate::distance::Meshed>>>,
     /// The solid the arena is an affine image of, where [`crate::edit::affine`] built it so.
     pub preimage: OnceLock<crate::rays::Preimage>,
+    /// The checker's record of the flags it found the arena sound with, a bit for each (see
+    /// `check::remembered`): written and read by the checker alone.
+    pub sound: AtomicU64,
 }
 
 /// One arena's memo. A copy of the arena shares it, its geometry being the same, until either
@@ -293,6 +306,9 @@ mod tests {
             ("pair_radial", |b| b.pair_radial()),
             ("face_mut", |b| {
                 let _ = b.face_mut(FaceId::at(0));
+            }),
+            ("share_memo", |b| {
+                b.share_memo(FaceId::at(0), Arc::default())
             }),
             ("set_vertex_tolerance", |b| {
                 b.set_vertex_tolerance(VertexId::at(0), 1e-3)

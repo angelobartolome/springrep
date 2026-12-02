@@ -4235,6 +4235,304 @@ fn a_plane_s_edge_past_the_end_of_a_closed_spline_has_that_spline_for_its_pcurve
     round_trip(&b);
 }
 
+/// A written file's entities by id, each the text between `=` and the closing `;`.
+fn entities(text: &str) -> crate::hash::HashMap<usize, &str> {
+    text.lines()
+        .filter_map(|l| {
+            let (id, body) = l.strip_prefix('#')?.split_once('=')?;
+            Some((id.parse().ok()?, body.strip_suffix(';')?))
+        })
+        .collect()
+}
+
+/// The ids an entity names, in order.
+fn named(body: &str) -> Vec<usize> {
+    body.split('#')
+        .skip(1)
+        .filter_map(|s| {
+            let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// A `CARTESIAN_POINT`'s point.
+fn cartesian_point(es: &crate::hash::HashMap<usize, &str>, id: usize) -> Point3 {
+    let body = es[&id];
+    let inner = &body[body.rfind('(').unwrap() + 1..body.find(')').unwrap()];
+    let xs: Vec<f64> = inner.split(',').map(|x| x.parse().unwrap()).collect();
+    Vec3::new(xs[0], xs[1], xs[2])
+}
+
+/// Each edge of a file written without pcurves whose curve is a B-spline, as its two vertices'
+/// points and its curve's first and last control points, which a clamped spline ends on.
+fn spline_edge_ends(text: &str) -> Vec<([Point3; 2], [Point3; 2])> {
+    let es = entities(text);
+    let vertex = |id: usize| cartesian_point(&es, named(es[&id])[0]);
+    let mut out = Vec::new();
+    for body in es.values() {
+        let Some(args) = body.strip_prefix("EDGE_CURVE(") else {
+            continue;
+        };
+        let [s, t, c] = named(args)[..] else {
+            panic!("an edge names two vertices and a curve: {body}");
+        };
+        if !es[&c].contains("B_SPLINE_CURVE") {
+            continue;
+        }
+        let ctrl = named(es[&c]);
+        let ends = [
+            cartesian_point(&es, ctrl[0]),
+            cartesian_point(&es, ctrl[ctrl.len() - 1]),
+        ];
+        out.push(([vertex(s), vertex(t)], ends));
+    }
+    out
+}
+
+/// A ring at a 65° lean pushed straight down into a block: below that lean the outline of the
+/// ring seen from above cusps and crosses itself, and the hole it leaves in the block's top is
+/// bounded by two edges along that one closed curve, each from one of its crossings to the
+/// other. The curve passes through each of the edges' vertices twice, so a reader taking each
+/// edge from where its first vertex lies on the whole curve to where its second does can take the
+/// wrong stretch: the file measured 1906.93 for the solid's 1907.0021. Each spline edge is now
+/// written over its own range, ending on its vertices, and the file reads back as the solid
+/// springrep built, against springrep's own measure of it, within two parts in 10⁸: the built
+/// solid is measured along its pcurves, fitted to its edges within the tolerance, the read one
+/// along its edges projected onto its faces.
+#[test]
+fn edges_along_a_curve_that_crosses_itself_are_written_over_their_own_ranges() {
+    let stock = block("block", [-8.0, -8.0, -8.0], [8.0, 8.0, 0.0]);
+    let lean = 65f64.to_radians();
+    let axis = Vec3::new(lean.sin(), 0.0, lean.cos());
+    let frame = Frame::new(Vec3::new(0.0, 0.0, 4.0), axis, Vec3::X).unwrap();
+    let ring = crate::primitive::torus(&frame, 3.0, 1.0, "ring").unwrap();
+    let motion = crate::sweep::Motion::Slide(Vec3::new(0.0, 0.0, -8.0));
+    let swept = crate::sweep::solid(&ring, &motion, "push").unwrap();
+    let b = boolean::difference(&stock, &swept).unwrap();
+    assert!(check::check(&b).is_empty(), "{:?}", check::check(&b));
+    let (volume, area) = (measure::volume(&b), measure::area(&b));
+
+    // Within its range the edge's curve is the solid's, and it passes through a vertex of its own
+    // again beyond the range: the edges of the hole in the top are such.
+    let crossing = b.edge_ids().any(|e| {
+        let edge = b.edge(e);
+        let Some(curve @ Curve::BSpline(_)) = &edge.curve else {
+            return false;
+        };
+        let (a, z) = curve.domain();
+        let (t0, t1) = edge.range;
+        let start = b.vertex(edge.start).point;
+        (0..=4000).any(|i| {
+            let t = a + (z - a) * i as f64 / 4000.0;
+            let beyond = (t - t0).abs().min((t - t1).abs()) > 0.1 && (t < t0 || t > t1);
+            beyond && curve.eval(t).dist(start) < 1e-3
+        })
+    });
+    assert!(crossing, "an edge's curve passes through its vertex again");
+
+    let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+    let ends = spline_edge_ends(&bare);
+    assert!(!ends.is_empty());
+    // Within a tenth of the tolerance: the solid's vertices lie within rounding of their curves.
+    let near = 0.1 * crate::tol::LINEAR;
+    for ([s, t], [first, last]) in ends {
+        assert!(
+            s.dist(first) < near && t.dist(last) < near,
+            "{s:?} {t:?} {first:?} {last:?}"
+        );
+    }
+    for text in [bare, write(&b, "part").unwrap()] {
+        let back = read(text.as_bytes(), "imp").unwrap();
+        assert!(back.rejected.is_empty(), "{:?}", back.rejected);
+        let c = back.brep;
+        assert!(check::check(&c).is_empty(), "{:?}", check::check(&c));
+        for (got, want, what) in [
+            (measure::volume(&c), volume, "volume"),
+            (measure::area(&c), area, "area"),
+        ] {
+            assert!((got - want).abs() <= 2e-8 * want, "{what} {got} vs {want}");
+        }
+    }
+}
+
+/// The solid x² + y² over a² plus z² over c², at most 1, about the z axis of `frame`: the whole
+/// ellipse of the xz plane through (a, 0) and (0, c) turned about the z axis, from its bottom pole
+/// up through x > 0 and back down the axis.
+fn spheroid_on(a: f64, c: f64, frame: &Frame) -> Brep {
+    let (major, minor, rotation, start) = if a >= c {
+        (a, c, 0.0, -PI / 2.0)
+    } else {
+        (c, a, PI / 2.0, PI)
+    };
+    let arc = Segment::Ellipse {
+        center: Vec2::ZERO,
+        rotation,
+        major,
+        minor,
+        start,
+        sweep: PI,
+    };
+    let axis = Segment::Line {
+        a: Vec2::new(0.0, c),
+        b: Vec2::new(0.0, -c),
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![seg(arc, "skin"), seg(axis, "axis")],
+        }],
+    };
+    let o = frame.origin;
+    let xz = Frame::new(o, -frame.y, frame.x).unwrap();
+    revolve(&outline, &xz, o, frame.z, TAU, "spheroid").unwrap()
+}
+
+/// Each `SURFACE_OF_REVOLUTION` of a written file, as its meridian's entity and the distance of
+/// each of its control points from the axis, signed along the direction of the furthest.
+fn revolution_meridians(text: &str) -> Vec<(String, Vec<f64>)> {
+    let es = entities(text);
+    let mut out = Vec::new();
+    for body in es.values() {
+        let Some(args) = body.strip_prefix("SURFACE_OF_REVOLUTION(") else {
+            continue;
+        };
+        let [curve, axis] = named(args)[..] else {
+            panic!("a surface of revolution names a curve and an axis: {body}");
+        };
+        let [o, d] = named(es[&axis])[..] else {
+            panic!("an axis names a point and a direction");
+        };
+        let o = cartesian_point(&es, o);
+        let d = cartesian_point(&es, d).unit().unwrap();
+        let meridian = es[&curve].to_string();
+        let off: Vec<Vec3> = if meridian.contains("B_SPLINE_CURVE") {
+            named(&meridian)
+                .into_iter()
+                .filter(|&id| es[&id].starts_with("CARTESIAN_POINT"))
+                .map(|id| {
+                    let q = cartesian_point(&es, id) - o;
+                    q - d * q.dot(d)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let far = off
+            .iter()
+            .copied()
+            .max_by(|a, b| a.norm().total_cmp(&b.norm()))
+            .and_then(|v| v.unit());
+        let signed = far.map_or(Vec::new(), |f| off.iter().map(|q| q.dot(f)).collect());
+        out.push((meridian, signed));
+    }
+    out
+}
+
+/// A spheroid turned from a whole ellipse has a meridian that crosses its axis, which turned a
+/// whole turn covers each point twice, the natural normal outward on the half the face lies on and
+/// inward on the other. Written with the whole ellipse for its meridian, a reader finding the
+/// face's edges on the surface finds them on either half: the benchmark's reader took the other
+/// for a hollowed prolate spheroid and measured it inside out, -306.93 for its 145.46. The face is
+/// now written on the half of the ellipse it lies on, rational quadratic arcs whose control points
+/// all lie on one side of the axis, and reads back as the spheroid, with pcurves and without,
+/// against the closed forms of its volume 4πa²c/3 and of its area, 2πa²(1 + (c/(ae))·asin e) for
+/// a prolate one, e² = 1 - a²/c², and 2πa²(1 + ((1 - e²)/e)·atanh e) for an oblate one,
+/// e² = 1 - c²/a², within a part in 10¹². A prolate spheroid hollowed to a wall 1 thick reads back
+/// as the solid springrep built.
+#[test]
+fn a_spheroid_turned_from_a_whole_ellipse_is_written_on_the_half_its_face_lies_on() {
+    let tilted = Frame::new(
+        Vec3::new(1.0, -2.0, 0.5),
+        Vec3::new(0.3, -0.4, 0.8),
+        Vec3::new(0.8, 0.6, 0.0),
+    )
+    .unwrap();
+    let on_one_side = |text: &str| {
+        let meridians = revolution_meridians(text);
+        assert!(!meridians.is_empty());
+        for (meridian, signed) in meridians {
+            assert!(
+                meridian.contains("B_SPLINE_CURVE"),
+                "a meridian written as {meridian}"
+            );
+            assert!(
+                signed.iter().all(|&x| x >= -1e-12),
+                "a meridian across its axis: {signed:?}"
+            );
+        }
+    };
+    for (a, c) in [(3.0f64, 6.0f64), (5.0, 2.0)] {
+        let e = (1.0 - (a * a).min(c * c) / (a * a).max(c * c)).sqrt();
+        let volume = 4.0 * PI * a * a * c / 3.0;
+        let area = if c > a {
+            TAU * a * a * (1.0 + c / (a * e) * e.asin())
+        } else {
+            TAU * a * a * (1.0 + (1.0 - e * e) / e * e.atanh())
+        };
+        for frame in [Frame::WORLD, tilted] {
+            let b = spheroid_on(a, c, &frame);
+            for (got, want) in [(measure::volume(&b), volume), (measure::area(&b), area)] {
+                assert!((got - want).abs() <= 1e-12 * want, "{got} vs {want}");
+            }
+            let bare = write_with(&b, "part", &WriteOptions::default().pcurves(false)).unwrap();
+            on_one_side(&bare);
+            for text in [bare, write(&b, "part").unwrap()] {
+                let back = read(text.as_bytes(), "imp").unwrap().brep;
+                assert!(check::check(&back).is_empty(), "{:?}", check::check(&back));
+                let got = [measure::volume(&back), measure::area(&back)];
+                for (got, want) in got.into_iter().zip([volume, area]) {
+                    assert!(
+                        (got - want).abs() <= 1e-12 * want,
+                        "{a} {c}: {got} vs {want}"
+                    );
+                }
+            }
+            round_trip(&b);
+        }
+    }
+    let prolate = spheroid_on(3.0, 6.0, &Frame::WORLD);
+    let hollow =
+        crate::edit::shell(&prolate, &[], 1.0, crate::edit::Wall::Inward, "shell").unwrap();
+    assert!(measure::volume(&hollow) > 0.0);
+    on_one_side(&write_with(&hollow, "part", &WriteOptions::default().pcurves(false)).unwrap());
+    round_trip(&hollow);
+}
+
+/// An edge's curve that loops back through the edge's start vertex reads from the curve's start,
+/// not from where it passes the vertex again. The cubic through seven points, at parameters 0 to
+/// 6, starts a twentieth of the tolerance off the origin, loops round through (2, 0, 0) and
+/// passes through the origin itself at 4 before it ends at (-2, 0, 0): the origin's nearest point
+/// on it is at 4, and the edge from the origin to (-2, 0, 0) was read as the stretch from 4 to 6,
+/// a third of it. It reads as all of it, from 0 to 6, and the same from its end where the curve
+/// passes through its end vertex before it gets there. A patch folded onto itself along its
+/// rim, sewn, gives such an edge.
+#[test]
+fn an_edge_whose_curve_passes_its_vertex_again_is_read_from_the_curve_s_end() {
+    let off = 0.05 * crate::tol::LINEAR;
+    let pts = [
+        Vec3::new(off, 0.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(1.0, -1.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(-1.0, 1.0, 0.0),
+        Vec3::new(-2.0, 0.0, 0.0),
+    ];
+    let ts = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let looped = crate::geom::BSpline::interpolate_at(&pts, &ts).unwrap();
+    let curve = Curve::BSpline(looped);
+    assert!(curve.eval(4.0).dist(Vec3::ZERO) < curve.eval(0.0).dist(Vec3::ZERO));
+    let range = super::topology::edge_range(&curve, Vec3::ZERO, pts[6], false);
+    assert_eq!(range, Some((0.0, 6.0)));
+
+    // The same curve run the other way: its end vertex is passed at 2 before the end at 6.
+    let back: Vec<Vec3> = pts.iter().rev().copied().collect();
+    let curve = Curve::BSpline(crate::geom::BSpline::interpolate_at(&back, &ts).unwrap());
+    assert!(curve.eval(2.0).dist(Vec3::ZERO) < curve.eval(6.0).dist(Vec3::ZERO));
+    let range = super::topology::edge_range(&curve, back[0], Vec3::ZERO, false);
+    assert_eq!(range, Some((0.0, 6.0)));
+}
+
 #[test]
 fn a_rational_circle_is_turned_to_start_where_its_edge_does() {
     // The unit circle as a rational quadratic in four quarter arcs, each a unit of parameter: by

@@ -1663,13 +1663,26 @@ impl Roll<'_> {
     }
 
     /// The section square to the chain at `at` by Newton steps from the centre `c`.
-    fn settled(&self, at: Place, mut c: Point3) -> Result<Section> {
+    fn settled(&self, at: Place, c: Point3) -> Result<Section> {
+        self.settled_on(at, c, None)
+    }
+
+    /// [`Roll::settled`], the ball touching the surfaces of `faces` where given, in place of the
+    /// faces its feet lie in ([`Roll::foot`]).
+    fn settled_on(&self, at: Place, mut c: Point3, faces: Option<[FaceId; 2]>) -> Result<Section> {
         let (e, along, i) = self.frame(at)?;
+        let foot = |k: usize, q: Point3| match faces {
+            Some(f) => {
+                let (p, n) = self.foot_on(f[k], q);
+                (p, n, f[k])
+            }
+            None => self.foot(i, k, q),
+        };
         // The centres' path runs along both contact normals' cross product: square to it, the
         // plane through the centre holds both contacts.
         let off_plane = |q: Point3| {
-            let (_, na, _) = self.foot(i, 0, q);
-            let (_, nb, _) = self.foot(i, 1, q);
+            let (_, na, _) = foot(0, q);
+            let (_, nb, _) = foot(1, q);
             (q - e).dot(na.cross(nb).unit_or_zero())
         };
         let third = |q: Point3| {
@@ -1688,8 +1701,8 @@ impl Roll<'_> {
             ]
         };
         for _ in 0..60 {
-            let (pa, na, _) = self.foot(i, 0, c);
-            let (pb, nb, _) = self.foot(i, 1, c);
+            let (pa, na, _) = foot(0, c);
+            let (pb, nb, _) = foot(1, c);
             // The plane's direction turns with the centre, so its row is the gradient of the
             // distance from the plane, by central differences.
             let row = if self.spine {
@@ -1705,8 +1718,8 @@ impl Roll<'_> {
             })?;
             c -= step;
             if step.norm() <= 1e-3 * tol::LINEAR {
-                let (a, na, fa) = self.foot(i, 0, c);
-                let (b, nb, fb) = self.foot(i, 1, c);
+                let (a, na, fa) = foot(0, c);
+                let (b, nb, fb) = foot(1, c);
                 // Settled only where every condition is met there too: near the axis of a side's
                 // cylinder of the ball's radius, where every point of a circle of it is as near,
                 // the plane's row is as steep as the foot there turns fast, so a negligible step
@@ -2348,6 +2361,31 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
             secs.push(s);
         }
         guess = Some(secs[0].centre);
+        let mid = roll.section_at(roll.place_in(link, 0.5 * (a + b)), Some(secs[n / 2].centre))?;
+        // A ball's end section at a junction or a vertex where the faces either side meet, and
+        // the chain runs on, tangent only to within the tolerance (an outline whose line and arc
+        // are given to six figures) is the ball on the faces beyond, square to the link beyond:
+        // a step of the angle between them times the ball's reach, which no sampling closes. The
+        // segment ends instead on the ball on its own faces, square to its own link, which stands
+        // off the section it shares with the next by as much, within the tolerance.
+        if roll.shape.ball() && roll.ring.is_none() {
+            for idx in [0, n] {
+                if secs[idx].face == mid.face {
+                    continue;
+                }
+                let t = params[idx];
+                let own = match roll.stretch_of(t) {
+                    Some(_) => roll.place_in(link, t),
+                    None => {
+                        let (i, d) = roll.on(link, t);
+                        Place::On(i, d)
+                    }
+                };
+                if let Ok(s) = roll.settled_on(own, secs[idx].centre, Some(mid.face)) {
+                    secs[idx] = s;
+                }
+            }
+        }
         // Across, the section's control points from contact 0 to contact 1, homogeneous, and an
         // arc's middle weight: a bevel's two points have none.
         let across = secs[0].rows()?.len();
@@ -2401,7 +2439,6 @@ fn fit_or_slow(roll: &Roll, a: f64, b: f64, hasty: bool) -> Result<Option<Segmen
             ctrl,
             (across == 3).then_some(weights),
         )?;
-        let mid = roll.section_at(roll.place_in(link, 0.5 * (a + b)), Some(secs[n / 2].centre))?;
         let mut worst = 0.0f64;
         for (i, near) in secs[..n].iter().enumerate() {
             let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
@@ -3479,20 +3516,33 @@ fn rolled(
     let sides: BTreeSet<(usize, FaceId)> = roll.slides.iter().map(|sl| (sl.k, sl.own)).collect();
     for (k, own) in sides {
         let v = k as f64;
+        // Round a closed chain from the middle of its last link, not from its first vertex: a
+        // contact that crosses or hops there, as round a loop whose every piece turns where the
+        // chain does, lies on the scan's seam, where it would be missed.
+        let seam = 0.5 * roll.links[n - 1].len;
         let (lo, hi) = match square {
-            _ if closed => (0.0, total),
+            _ if closed => (-seam, total - seam),
             Some((_, span)) => span,
             None => (trims[0].s_at(v), trims[1].s_at(v)),
         };
         let found = roll.slid(k, own, lo, hi)?;
         let margin = 1e-9 * total.max(1.0);
-        let inside = |t: f64| t > lo + margin && t < hi - margin;
+        let inside = |t: f64| closed || (t > lo + margin && t < hi - margin);
         for (si, t) in found.crossings {
             if inside(t) {
-                slid[si].push(t);
+                slid[si].push(roll.wrap(t));
             }
         }
-        hops.extend(found.hops.into_iter().filter(|h| inside(h.at)));
+        hops.extend(
+            found
+                .hops
+                .into_iter()
+                .filter(|h| inside(h.at))
+                .map(|mut h| {
+                    h.at = roll.wrap(h.at);
+                    h
+                }),
+        );
         for (si, far) in found.far.into_iter().enumerate() {
             onto_far[si] |= far;
         }
@@ -4153,12 +4203,19 @@ fn rolled(
     let mut fmap: Vec<Option<FaceId>> = vec![None; body.face_ids().count()];
     for f in body.face_ids() {
         let face = body.face(f);
-        let nf = out.add_face(
-            face.surface.clone(),
-            face.reversed,
-            face.names.iter().cloned(),
-        );
-        fmap[f.index()] = Some(nf);
+        // Made with its first loop: a face whose every edge the blend takes, its whole strip
+        // under it, as a rim's under earlier rounds wider than the strip of flat between them
+        // and the rim, keeps none, and goes.
+        let mut nf: Option<FaceId> = None;
+        let mut made = |out: &mut Brep| {
+            *nf.get_or_insert_with(|| {
+                out.add_face(
+                    face.surface.clone(),
+                    face.reversed,
+                    face.names.iter().cloned(),
+                )
+            })
+        };
         let end_here: Vec<usize> = (0..ends.len()).filter(|&t| ends[t].face == f).collect();
         let push_new = |specs: &mut Vec<CoedgeSpec>,
                         hint: &mut Option<Vec2>,
@@ -4328,8 +4385,10 @@ fn rolled(
                         None => push_new(&mut specs, &mut hint, &out, e, reversed),
                     }
                 }
-                out.add_loop(nf, specs);
+                let id = made(&mut out);
+                out.add_loop(id, specs);
             }
+            fmap[f.index()] = nf;
             continue;
         }
         for &lp in &face.loops {
@@ -4492,8 +4551,10 @@ fn rolled(
                 }
                 i += run;
             }
-            out.add_loop(nf, specs);
+            let id = made(&mut out);
+            out.add_loop(id, specs);
         }
+        fmap[f.index()] = nf;
     }
 
     // The segments' faces: side 0's contact against its use there, then round by the arcs and
@@ -4657,7 +4718,7 @@ fn rolled(
             .shell(sh)
             .faces
             .iter()
-            .map(|f| fmap[f.index()].expect("every face is copied"))
+            .filter_map(|f| fmap[f.index()])
             .collect();
         if body.shell(sh).faces.contains(&picked[0].faces[0]) {
             faces.extend(&blends);

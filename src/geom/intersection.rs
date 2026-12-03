@@ -274,6 +274,77 @@ struct Node {
     uv: UvPair,
 }
 
+/// The values of u and of v along whose lines spline surface `s` is C¹ at most, inside its
+/// parameters, each with whether it is C⁰ there: knots of a parameter that is not periodic,
+/// repeated at least as often as its degree less one, and C⁰ where as often as the degree. A curve
+/// on the surface turns its curvature across such a line, and across a C⁰ one, where the surface
+/// may crease, its tangent too; a cubic C² through its points can follow either only by ringing
+/// about it. None for any other surface.
+fn creases(s: &Surface) -> [Vec<(f64, bool)>; 2] {
+    let Surface::Nurbs(n) = s else {
+        return [Vec::new(), Vec::new()];
+    };
+    let (degrees, knots, domain) = (n.degrees(), n.knots(), n.domain());
+    let periodic = [n.u_period().is_some(), n.v_period().is_some()];
+    let along = |k: usize| {
+        let (d, kn, (lo, hi)) = [
+            (degrees.0, knots.0, domain.0),
+            (degrees.1, knots.1, domain.1),
+        ][k];
+        let mut out = Vec::new();
+        if periodic[k] {
+            return out;
+        }
+        let mut i = 0;
+        while i < kn.len() {
+            let j = kn[i..].iter().take_while(|&&x| x == kn[i]).count();
+            if j + 1 >= d.max(2) && kn[i] > lo && kn[i] < hi {
+                out.push((kn[i], j >= d));
+            }
+            i += j;
+        }
+        out
+    };
+    [along(0), along(1)]
+}
+
+/// Where the branch between nodes `n0` and `n1` crosses the line on which `off` is zero, `off`
+/// being of opposite signs at the two: the fraction of the chord between them and the point on
+/// both surfaces there, found by halving along the chord, each point refined onto both surfaces in
+/// the plane square to the chord. None where a point does not refine.
+fn knot_crossing(
+    a: &Surface,
+    b: &Surface,
+    (n0, n1): (&Node, &Node),
+    off: &dyn Fn(&Node) -> f64,
+) -> Option<(f64, Node)> {
+    let chord = n1.p - n0.p;
+    let (len, dir) = (chord.norm(), chord.unit()?);
+    let (mut lo, mut hi, mut below) = (0.0, 1.0, off(n0) < 0.0);
+    let mut best = None;
+    while (hi - lo) * len > 1e-4 * tol::LINEAR {
+        let f = 0.5 * (lo + hi);
+        let (p, uv) = refine(a, b, n0.p.lerp(n1.p, f), Some(n0.uv), Some(dir))?;
+        let n = Node { p, uv };
+        let g = off(&n);
+        best = Some((f, n));
+        if g == 0.0 {
+            break;
+        }
+        if (g < 0.0) == below {
+            lo = f;
+            below = g < 0.0;
+        } else {
+            hi = f;
+        }
+    }
+    best
+}
+
+/// How small the cross product of a surface's two derivatives is at a pole or an apex, as a
+/// share of the square of the longer: there the surface has no one normal.
+const POLE: f64 = 1e-9;
+
 /// What a branch too short to fit a curve through is refused with.
 pub(crate) const SHORT_BRANCH: &str = "an intersection branch is shorter than the tolerance";
 
@@ -387,6 +458,17 @@ impl IntersectionCurve {
             let (ua, ub) = n.uv;
             a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y))
         };
+        // Whether both surfaces have a normal at parameters `uv`, to tell the branch's direction
+        // by: at a pole or an apex, where a surface's two derivatives span no plane, every
+        // meridian that comes to the point has a normal of its own, and the one the surface
+        // gives there says nothing of the branch.
+        let regular = |(ua, ub): UvPair| {
+            let plane = |s: &Surface, uv: Vec2| {
+                let (_, du, dv) = s.d1(uv.x, uv.y);
+                du.cross(dv).norm() > POLE * du.norm().max(dv.norm()).powi(2)
+            };
+            plane(&a, ua) && plane(&b, ub)
+        };
         // Where the surfaces touch, refinement has no unique step; a point there already within
         // half the tolerance of both is as near as the fit needs.
         let on_both = |p: Point3| {
@@ -425,16 +507,159 @@ impl IntersectionCurve {
                     .ok_or_else(failed)
             })
             .collect::<Result<_>>()?;
+        // Where an open branch crosses a line along which either surface is C¹ at most, the
+        // curve's curvature turns there too: a node is put where it crosses, found by halving
+        // along the chord between the nodes either side, and the curve is joined only C¹ there,
+        // its derivative the one the two surfaces' normals give ([`BSpline::interpolate_held`]).
+        // Across a line along which a surface is C⁰ its normal may turn, and the curve's tangent
+        // with it: it is joined C⁰, with the derivative either side that side's normal gives.
+        let lines = [creases(&a), creases(&b)];
+        let mut joins: Vec<(Point3, usize, usize, f64, bool)> = Vec::new();
+        if !closed && lines.iter().flatten().any(|l| !l.is_empty()) {
+            nodes = forward(distinct(nodes, closed)?, closed)?;
+            let mut out: Vec<Node> = Vec::with_capacity(nodes.len() + 4);
+            for (i, &n0) in nodes.iter().enumerate() {
+                out.push(n0);
+                let Some(&n1) = nodes.get(i + 1) else {
+                    break;
+                };
+                type Line = (usize, usize, f64, bool);
+                let mut found: Vec<(f64, Node, Line)> = Vec::new();
+                for (side, k) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    for &(x, c0) in &lines[side][k] {
+                        let off = |n: &Node| {
+                            let uv = if side == 0 { n.uv.0 } else { n.uv.1 };
+                            [uv.x, uv.y][k] - x
+                        };
+                        if off(&n0) == 0.0 && i > 0 {
+                            joins.push((n0.p, side, k, x, c0));
+                        }
+                        if off(&n0) * off(&n1) < 0.0
+                            && let Some((f, c)) = knot_crossing(&a, &b, (&n0, &n1), &off)
+                        {
+                            found.push((f, c, (side, k, x, c0)));
+                        }
+                    }
+                }
+                found.sort_by(|x, y| x.0.total_cmp(&y.0));
+                for (_, c, (side, k, x, c0)) in found {
+                    if c.p.dist(out[out.len() - 1].p) <= tol::LINEAR {
+                        if out.len() == 1 {
+                            continue;
+                        }
+                        out.pop();
+                    }
+                    out.push(c);
+                    joins.push((c.p, side, k, x, c0));
+                }
+            }
+            nodes = out;
+        }
         for _ in 0..16 {
             nodes = forward(distinct(nodes, closed)?, closed)?;
             let pts: Vec<Point3> = nodes.iter().map(|n| n.p).collect();
+            let params = chord_params(&pts, closed).map_err(numerical)?;
+            // How fast the curve runs by its parameter at point `at`, along the unit direction
+            // `dir`: the derivative there of the polynomial through the points `idx`, which
+            // holds `at`. The parameters are chord lengths, so the curve runs at the chords'
+            // speed and not at one: a derivative held at unit length bends the span beside it
+            // to make up the difference. One where the points give no speed along `dir`.
+            let speed = |idx: &[usize], at: usize, dir: Vec3| {
+                let mut d = Vec3::ZERO;
+                for &j in idx {
+                    let l = if j == at {
+                        (idx.iter().filter(|&&m| m != j))
+                            .map(|&m| 1.0 / (params[j] - params[m]))
+                            .sum::<f64>()
+                    } else {
+                        (idx.iter().filter(|&&m| m != j && m != at))
+                            .map(|&m| (params[at] - params[m]) / (params[j] - params[m]))
+                            .product::<f64>()
+                            / (params[j] - params[at])
+                    };
+                    d += pts[j] * l;
+                }
+                let s = d.dot(dir);
+                if s > 0.0 && s.is_finite() { s } else { 1.0 }
+            };
+            let n_pts = pts.len();
+            let joined: Vec<(usize, Vec3, Vec3)> = (1..nodes.len().saturating_sub(1))
+                .filter_map(|j| {
+                    let &(_, side, k, x, c0) = joins.iter().find(|q| q.0 == nodes[j].p)?;
+                    let way = nodes[j + 1].p - nodes[j - 1].p;
+                    // The unit tangent the two normals give, with the line's own surface's
+                    // parameters moved `by` across it, off the knot onto one side.
+                    let tangent = |by: f64| {
+                        let (mut ua, mut ub) = nodes[j].uv;
+                        let uv = if side == 0 { &mut ua } else { &mut ub };
+                        if k == 0 {
+                            uv.x = x + by;
+                        } else {
+                            uv.y = x + by;
+                        }
+                        let t = a.normal(ua.x, ua.y).cross(b.normal(ub.x, ub.y));
+                        (t.norm() > 1e-3 && regular((ua, ub))).then(|| {
+                            let t = t.unit_or_zero();
+                            if t.dot(way) < 0.0 { -t } else { t }
+                        })
+                    };
+                    if !c0 {
+                        let t = tangent(0.0)?;
+                        let t = t * speed(&[j - 1, j, j + 1], j, t);
+                        return Some((j, t, t));
+                    }
+                    // Which way along the curve the line's parameter grows, from the nodes either
+                    // side: the side before the node is the one it comes from.
+                    let at = |n: &Node| {
+                        let uv = if side == 0 { n.uv.0 } else { n.uv.1 };
+                        [uv.x, uv.y][k]
+                    };
+                    let rising = at(&nodes[j + 1]) > at(&nodes[j - 1]);
+                    let nudge = 1e-11 * x.abs().max(1.0);
+                    let (before, after) = (tangent(-nudge)?, tangent(nudge)?);
+                    let (before, after) = if rising {
+                        (before, after)
+                    } else {
+                        (after, before)
+                    };
+                    // Each side's speed from that side's own points.
+                    let back: Vec<usize> = (j.saturating_sub(2)..=j).collect();
+                    let on: Vec<usize> = (j..=(j + 2).min(n_pts - 1)).collect();
+                    Some((
+                        j,
+                        before * speed(&back, j, before),
+                        after * speed(&on, j, after),
+                    ))
+                })
+                .collect();
+            // An open curve's end, where its surfaces cross at an angle, runs along their normals'
+            // cross product: held to it, rather than left not-a-knot, the end span follows the
+            // curve's own tangent there, as a curve run on past its end needs.
+            let end = |i: usize, way: Vec3| {
+                let t = heading(&nodes[i]);
+                (t.norm() > 1e-3 && regular(nodes[i].uv)).then(|| {
+                    let t = t.unit_or_zero();
+                    let t = if t.dot(way) < 0.0 { -t } else { t };
+                    // The four points nearest the end, as an end left to its points takes.
+                    let near: Vec<usize> = if i == 0 {
+                        (0..n_pts.min(4)).collect()
+                    } else {
+                        (n_pts.saturating_sub(4)..n_pts).collect()
+                    };
+                    t * speed(&near, i, t)
+                })
+            };
+            let last = pts.len() - 1;
             let approx = if closed {
                 BSpline::interpolate_periodic(&pts)
             } else {
-                BSpline::interpolate(&pts)
+                let ends = [
+                    end(0, pts[1] - pts[0]),
+                    end(last, pts[last] - pts[last - 1]),
+                ];
+                BSpline::interpolate_held(&pts, &params, ends, &joined)
             }
             .map_err(numerical)?;
-            let params = chord_params(&pts, closed).map_err(numerical)?;
             let n_seg = if closed { pts.len() } else { pts.len() - 1 };
             let next_of = |i: usize| (i + 1) % pts.len();
             let err: Vec<f64> = (0..n_seg)

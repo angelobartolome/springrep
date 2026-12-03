@@ -127,8 +127,13 @@ fn watertight(b: &Brep) -> bool {
 
 /// The crown's round: every face of `feature` that is a spline surface, and every point of it on
 /// a ball of radius `R` that touches the hub and the crown, `R` along its normal from it and `R`
-/// off both their surfaces. The rest of `feature`'s faces are the flat's round asked for with it,
-/// a torus about the hub's axis, or a wall's, a cylinder beside it. Returns how many crown faces
+/// off both their surfaces, or on the flat's round, the torus where a ball touches the hub and
+/// the flat: a piece of that round next to the crown's may be fitted where the torus does not
+/// hold the sections closely enough, which a platform's maths library can decide. Only the face's
+/// own points count: its surface may run on past where the face is trimmed, and how it runs on
+/// there is no part of the solid; at least one point of a grid over the surface's parameters
+/// must fall in the face. The rest of `feature`'s faces are the flat's round asked for with it,
+/// a torus about the hub's axis, or a wall's, a cylinder beside it. Returns how many spline faces
 /// there are.
 fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
     let mut crowns = 0;
@@ -151,6 +156,12 @@ fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
         };
         crowns += 1;
         let ((u0, u1), (v0, v1)) = fitted.domain();
+        let mut on = 0;
+        let bb = measure::face_bbox(b, f);
+        let beside = |q: Vec3| {
+            let (q, lo, hi) = (q.to_array(), bb.min.to_array(), bb.max.to_array());
+            (0..3).all(|k| q[k] >= lo[k] - 1e-6 && q[k] <= hi[k] + 1e-6)
+        };
         for i in 0..=64 {
             for j in 0..=8 {
                 let (u, v) = (
@@ -158,6 +169,14 @@ fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
                     v0 + (v1 - v0) * j as f64 / 8.0,
                 );
                 let (q, n) = (s.eval(u, v), s.normal(u, v));
+                if !beside(q) || measure::face_at(b, q).is_none_or(|(g, d)| g != f || d > 1e-6) {
+                    continue;
+                }
+                on += 1;
+                let rho = q.x.hypot(q.y);
+                if ((rho - (HUB + R)).hypot(q.z - (FLAT + R)) - R).abs() < 1e-6 {
+                    continue;
+                }
                 // The centre: the side of the surface away from both the hub's axis and the
                 // crown's.
                 let off = |c: Vec3| (c.x.hypot(c.y) - HUB, c.y.hypot(c.z - ZC) - RC);
@@ -173,6 +192,7 @@ fn assert_ball_touches(b: &Brep, feature: &str) -> usize {
                 assert!((off_crown - R).abs() < 1e-6, "{q:?} {off_crown}");
             }
         }
+        assert!(on >= 1, "none of the grid's points on face {f:?}");
     }
     crowns
 }

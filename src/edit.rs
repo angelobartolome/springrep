@@ -16,6 +16,7 @@ use crate::{
     measure,
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sheet,
     sweep::revolve,
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
@@ -65,6 +66,86 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             "a shell's wall must be thicker than the tolerance".into(),
         ));
     }
+    followed(s, open, thickness, wall, feature).or_else(|e| match e {
+        Error::Unsupported(_) if wall == Wall::Inward && rounded_into(s, open) => {
+            opened(s, open, thickness, feature).map_err(|_| e)
+        }
+        _ => Err(e),
+    })
+}
+
+/// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
+/// and every other wall beside one does too or meets it square, where the wall followed to the
+/// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
+/// straight out, each leaves the corner between them standing.
+fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
+    let outward = |f: FaceId, p: Point3| {
+        let sf = &s.face(f).surface;
+        let uv = measure::face_params(s, f, p);
+        let n = sf.normal(uv.x, uv.y);
+        if s.face(f).reversed { -n } else { n }
+    };
+    let mut tangent = false;
+    for e in s.edge_ids() {
+        let Some((f, g)) = edge_faces(s, e) else {
+            continue;
+        };
+        let x = s.edge(e);
+        let Some(c) = &x.curve else { continue };
+        if f == g || !(open.contains(&f) || open.contains(&g)) {
+            continue;
+        }
+        let walls = open.contains(&f) != open.contains(&g);
+        let normals = [0.25, 0.5, 0.75].map(|k| {
+            let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
+            (outward(f, p), outward(g, p))
+        });
+        if normals
+            .iter()
+            .all(|(n, m)| n.dot(*m) > 0.0 && n.cross(*m).norm() <= tol::TANGENT)
+        {
+            tangent |= walls;
+        } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
+            return false;
+        }
+    }
+    tangent
+}
+
+/// An inward shell open at faces its walls run into through rounds, which the walls leave as they
+/// move: every face is moved in, the open ones too, so the faces that were tangent still are, and
+/// each opening is cut straight out from where it moved to. The wall ends there along its own
+/// normal.
+fn opened(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+    let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, -t)).collect();
+    let (cavity, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+    if !kept {
+        return Err(Error::Unsupported(
+            "a shell open at a face that closes as the walls move".into(),
+        ));
+    }
+    let mut tools = vec![cavity];
+    for &f in open {
+        let face = sheet::from_faces(&tools[0], &[f])?;
+        tools.push(sheet::thicken(
+            &face,
+            t,
+            0.0,
+            sheet::Corners::Sharp,
+            feature,
+        )?);
+    }
+    let inner = FaceName::new(feature, FaceName::INNER);
+    for b in &mut tools {
+        for f in b.face_ids().collect::<Vec<_>>() {
+            b.set_face_names(f, std::iter::once(inner.clone()).collect());
+        }
+    }
+    boolean::difference_all(s, &tools.iter().collect::<Vec<_>>())
+}
+
+/// [`shell`] with each wall followed to where the faces beside it move.
+fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
     let inner = FaceName::new(feature, FaceName::INNER);
     // Every face moved `by` along its outward normal, the open ones `open_by`.
     // A wall that closes beside an edge turned the other way leaves no corner to meet sharp: the

@@ -439,3 +439,270 @@ fn an_inward_shell_keeps_the_circular_join_of_a_torus_and_cylinder() {
 fn an_outward_shell_keeps_the_circular_join_of_a_torus_and_cylinder() {
     shell_at_a_torus_cylinder_join(Wall::Outward, 0.25);
 }
+
+/// The 20 × 20 × 10 block with every upright edge rounded R4 and the rim of its top rounded R2: the
+/// top meets the walls through rounds only.
+fn rounded_top() -> Brep {
+    let pairs = [
+        ("block.u_min", "block.v_min"),
+        ("block.v_min", "block.u_max"),
+        ("block.u_max", "block.v_max"),
+        ("block.v_max", "block.u_min"),
+    ];
+    let b = fillet(&block(), &pairs, 4.0, "round").unwrap();
+    let top = *picked(&b, &["block.end"]).first().unwrap();
+    let rim = b.coedge(b.lp(b.face(top).loops[0]).coedges[0]).edge;
+    springrep::blend::fillet_edges(&b, &[rim], 2.0, "rim").unwrap()
+}
+
+/// The volume of [`rounded_top`] with every face moved `d` in: at height z in the rim the section
+/// is inset by r − √(r² − z²), whose first two moments over the rim are r²(1 − π/4) and r³(5/3 −
+/// π/2).
+fn rounded_top_volume(d: f64) -> f64 {
+    let (w, c, r) = (20.0 - 2.0 * d, 4.0 - d, 2.0 - d);
+    let cut = 1.0 - PI / 4.0;
+    let area = w * w - 4.0 * cut * c * c;
+    let around = 4.0 * (w - 2.0 * c) + TAU * c;
+    area * (10.0 - 2.0 * d) - around * r * r * cut + PI * r.powi(3) * (5.0 / 3.0 - PI / 2.0)
+}
+
+/// The top of [`rounded_top`], the same however far its faces are moved: the rounds' centres stay.
+fn rounded_top_area() -> f64 {
+    16.0 * 16.0 - (4.0 - PI) * 2.0 * 2.0
+}
+
+#[test]
+fn a_shell_opens_at_a_face_its_walls_run_into_through_rounds() {
+    // The top is tangent to the rim's round. The wall ends there along its normal, so the opening
+    // is the whole top: the cavity is the block with every face moved in, and the top's own outline
+    // run up to it.
+    let b = rounded_top();
+    assert!((measure::volume(&b) - rounded_top_volume(0.0)).abs() < 1e-6);
+    let open: Vec<_> = picked(&b, &["block.end"]).into_iter().collect();
+    let t = 0.5;
+    let inward = edit::shell(&b, &open, t, Wall::Inward, "wall").unwrap();
+    let want = rounded_top_volume(0.0) - rounded_top_volume(t) - rounded_top_area() * t;
+    assert!(check::check(&inward).is_empty());
+    assert!(
+        (measure::volume(&inward) - want).abs() < 1e-5,
+        "{} vs {want}",
+        measure::volume(&inward)
+    );
+}
+
+#[test]
+fn a_shell_opens_at_a_curved_face_its_walls_run_into_through_rounds() {
+    // A bar 16 wide and 20 long, its top the cylinder of radius 12 about the middle of its base,
+    // run into the sides through rounds of radius 2 about (±6, 8). The opening is cut out to the
+    // top itself, cylinder on cylinder.
+    let (r, round, length, t) = (12.0, 2.0, 20.0, 0.5);
+    let lean = f64::atan2(6.0, 8.0);
+    let turn = FRAC_PI_2 - lean;
+    let line = |a: (f64, f64), b: (f64, f64), n: &str| {
+        NamedSegment::new(
+            Segment::Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            },
+            n,
+        )
+    };
+    let arc = |c: (f64, f64), radius: f64, start: f64, sweep: f64, n: &str| {
+        NamedSegment::new(
+            Segment::Arc {
+                center: Vec2::new(c.0, c.1),
+                radius,
+                start,
+                sweep,
+            },
+            n,
+        )
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line((-8.0, 0.0), (8.0, 0.0), "base"),
+                line((8.0, 0.0), (8.0, 8.0), "right"),
+                arc((6.0, 8.0), round, 0.0, turn, "right_round"),
+                arc((0.0, 0.0), r, turn, 2.0 * lean, "top"),
+                arc((-6.0, 8.0), round, FRAC_PI_2 + lean, turn, "left_round"),
+                line((-8.0, 8.0), (-8.0, 0.0), "left"),
+            ],
+        }],
+    };
+    let b = extrude(&outline, &up(0.0), length, "bar").unwrap();
+    // The section moved d in: the top's sector, the two rounds' sectors, the trapezoids under
+    // them, less the strip the base moves over.
+    let section = |d: f64| {
+        lean * (r - d).powi(2) + turn * (round - d).powi(2) + 2.0 * (40.0 - 8.0 * d)
+            - 2.0 * d * (8.0 - d)
+    };
+    assert!((measure::volume(&b) - section(0.0) * length).abs() < 1e-6);
+    let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
+    let shell = edit::shell(&b, &open, t, Wall::Inward, "wall").unwrap();
+    assert!(check::check(&shell).is_empty());
+    let mouth = lean * (r * r - (r - t).powi(2));
+    let want = section(0.0) * length - (section(t) + mouth) * (length - 2.0 * t);
+    assert!(
+        (measure::volume(&shell) - want).abs() < 1e-5,
+        "{} vs {want}",
+        measure::volume(&shell)
+    );
+}
+
+#[test]
+fn a_shell_open_where_a_leaning_wall_meets_the_opening_sharp_is_not_cut_square() {
+    // A bar whose right side runs into the top through a round, and whose left side leans in to
+    // meet the top at a sharp edge. A wall cut straight out from the moved top would not follow the
+    // leaning side to the opening.
+    let line = |a: (f64, f64), b: (f64, f64), n: &str| {
+        NamedSegment::new(
+            Segment::Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            },
+            n,
+        )
+    };
+    let round = Segment::Arc {
+        center: Vec2::new(6.0, 8.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: FRAC_PI_2,
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line((-8.0, 0.0), (8.0, 0.0), "base"),
+                line((8.0, 0.0), (8.0, 8.0), "right"),
+                NamedSegment::new(round, "round"),
+                line((6.0, 10.0), (-5.0, 10.0), "top"),
+                line((-5.0, 10.0), (-8.0, 0.0), "left"),
+            ],
+        }],
+    };
+    let b = extrude(&outline, &up(0.0), 20.0, "bar").unwrap();
+    let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
+    let shell = edit::shell(&b, &open, 0.5, Wall::Inward, "wall");
+    assert!(matches!(shell, Err(springrep::Error::Unsupported(_))));
+}
+
+#[test]
+fn a_shell_moves_a_hole_through_a_sloping_face() {
+    // A block whose top slopes from z = 10 at x = −10 to z = 6 at x = 10, with an upright Ø4 hole.
+    // The hole's seam, on its +y side, ends on the slope, where only the slope and the hole itself
+    // meet.
+    let side = Profile {
+        loops: vec![ProfileLoop {
+            segments: [[-10.0, 0.0], [10.0, 0.0], [10.0, 6.0], [-10.0, 10.0]]
+                .iter()
+                .zip([[10.0, 0.0], [10.0, 6.0], [-10.0, 10.0], [-10.0, 0.0]])
+                .zip(["base", "low", "slope", "high"])
+                .map(|((&a, b), n)| {
+                    NamedSegment::new(
+                        Segment::Line {
+                            a: Vec2::new(a[0], a[1]),
+                            b: Vec2::new(b[0], b[1]),
+                        },
+                        n,
+                    )
+                })
+                .collect(),
+        }],
+    };
+    let upright = Frame::new(Vec3::new(0.0, 10.0, 0.0), -Vec3::Y, Vec3::X).unwrap();
+    let wedge = extrude(&side, &upright, 20.0, "wedge").unwrap();
+    let turned = Frame::new(Vec3::new(1.0, 2.0, -1.0), Vec3::Z, Vec3::Y).unwrap();
+    let hole = extrude(&Profile::circle(Vec2::ZERO, 4.0), &turned, 20.0, "hole").unwrap();
+    let b = springrep::boolean::difference(&wedge, &hole).unwrap();
+    let open: Vec<_> = picked(&b, &["wedge.base"]).into_iter().collect();
+    let t = 1.0;
+    let shell = edit::shell(&b, &open, t, Wall::Inward, "wall").unwrap();
+    assert!(check::check(&shell).is_empty());
+    // A slope moved t in drops by t·√(1 + 0.2²), and is as high over the middle as on average.
+    let top = |x: f64| 8.0 - 0.2 * x;
+    let drop = t * 1.04f64.sqrt();
+    let solid = 400.0 * top(0.0) - PI * 4.0 * top(1.0);
+    let cavity = 18.0 * 18.0 * (top(0.0) - drop) - PI * 9.0 * (top(1.0) - drop);
+    assert!(
+        (measure::volume(&shell) - (solid - cavity)).abs() < 1e-6,
+        "{} vs {}",
+        measure::volume(&shell),
+        solid - cavity
+    );
+}
+
+#[test]
+fn a_shell_moves_a_round_that_ends_at_a_slanting_wall() {
+    // A disc R10 × 8 cut flat 4 short of its axis, its curved top edge rounded R2, open at the
+    // base. The round ends where the flat wall crosses it at a slant, and is tangent to the top and
+    // to the curved wall.
+    let (r, y) = (10.0, 4.0);
+    let x = f64::sqrt(r * r - y * y);
+    let from = f64::atan2(-y, x);
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                NamedSegment::new(
+                    Segment::Line {
+                        a: Vec2::new(-x, -y),
+                        b: Vec2::new(x, -y),
+                    },
+                    "flat",
+                ),
+                NamedSegment::new(
+                    Segment::Arc {
+                        center: Vec2::ZERO,
+                        radius: r,
+                        start: from,
+                        sweep: PI - 2.0 * from,
+                    },
+                    "side",
+                ),
+            ],
+        }],
+    };
+    let disc = extrude(&outline, &up(0.0), 8.0, "disc").unwrap();
+    let b = fillet(&disc, &[("disc.side", "disc.end")], 2.0, "round").unwrap();
+    // The section of radius q cut flat `flat` from the axis, and the volume of the part with its
+    // curved wall, flat wall, top and round all moved d in, by Simpson's rule over the angle up the
+    // round.
+    let section =
+        |q: f64, flat: f64| q * q * (PI - (flat / q).acos()) + flat * (q * q - flat * flat).sqrt();
+    let volume = |d: f64| {
+        let (r, flat, h, round) = (r - d, y - d, 8.0 - d, 2.0 - d);
+        let n = 2000;
+        let step = FRAC_PI_2 / n as f64;
+        let rim: f64 = (0..=n)
+            .map(|k| {
+                let a = k as f64 * step;
+                let w = if k == 0 || k == n {
+                    1.0
+                } else if k % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * section(r - round + round * a.cos(), flat) * round * a.cos()
+            })
+            .sum::<f64>()
+            * step
+            / 3.0;
+        section(r, flat) * (h - round) + rim
+    };
+    assert!(
+        (measure::volume(&b) - volume(0.0)).abs() < 1e-5,
+        "{} vs {}",
+        measure::volume(&b),
+        volume(0.0)
+    );
+    let open: Vec<_> = picked(&b, &["disc.start"]).into_iter().collect();
+    let shell = edit::shell(&b, &open, 1.0, Wall::Inward, "wall").unwrap();
+    assert!(check::check(&shell).is_empty());
+    let want = volume(0.0) - volume(1.0);
+    assert!(
+        (measure::volume(&shell) - want).abs() < 1e-5,
+        "{} vs {want}",
+        measure::volume(&shell)
+    );
+}

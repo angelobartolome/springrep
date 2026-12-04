@@ -118,7 +118,7 @@ pub(super) fn sheet<'a>(
 }
 
 /// The surface through `map` over `region` of `plane` alone, where the map runs off over the
-/// rest of the plane.
+/// rest of the plane, or where the face is cut where its sweep folds.
 pub(super) fn sheet_of<'a>(
     ctx: &Ctx,
     plane: &Plane,
@@ -128,6 +128,76 @@ pub(super) fn sheet_of<'a>(
 ) -> Result<Sheet<'a>> {
     let links: Vec<usize> = region.loops.iter().flatten().map(|x| x.0).collect();
     sheet_over(ctx, plane, &links, map, care)
+}
+
+/// [`sheet_of`] over at least the box `(lo, hi)` of the plane, which [`outgrown`] gives.
+pub(super) fn sheet_holding<'a>(
+    ctx: &Ctx,
+    plane: &Plane,
+    map: &'a dyn Fn(Vec2) -> Point3,
+    care: &dyn Fn(Vec2) -> bool,
+    (lo, hi): (Vec2, Vec2),
+) -> Result<Sheet<'a>> {
+    let sites = sites(plane);
+    Ok(Sheet {
+        surface: fit::surface(map, lo, hi, ctx.size, care, &sites)?,
+        map,
+    })
+}
+
+/// Where the fitted surface of `face` is too small for its loops, the box of the plane that holds
+/// them, to fit it again over. The surface spans the box of the points its region's links pass
+/// through, but a spline parameter curve between them may run past it: it is fitted to its curve
+/// in space, and near a fold, where the map nearly drops rank, its parameters move along the map's
+/// kernel at no cost there. Off its domain a B-spline surface is no surface, and a reader finds
+/// the edge off its face. A spline lies in the hull of its control points, so the box that holds
+/// theirs holds it. Periodic parameters are left as they are, and so is a box a curve leaves by
+/// no more than a billionth of it, as an end interpolated at its side does by rounding: a face
+/// refitted alone no longer shares the surface of the regions beside it. The box returned reaches
+/// past each side the curves cross by as far again, so that the next fit, which moves them by less
+/// than this one moved the surface, lands inside it with room left rather than on its edge.
+pub(super) fn outgrown(face: &OutFace) -> Option<(Vec2, Vec2)> {
+    let Surface::Nurbs(n) = &face.surface else {
+        return None;
+    };
+    let ((u0, u1), (v0, v1)) = n.domain();
+    let (mut lo, mut hi) = (Vec2::new(u0, v0), Vec2::new(u1, v1));
+    for t in face.loops.iter().flatten() {
+        let UvMap::Spline(s) = &t.map else { continue };
+        for p in s.control_points() {
+            lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+        }
+    }
+    let periodic = (
+        face.surface.u_period().is_some(),
+        face.surface.v_period().is_some(),
+    );
+    if periodic.0 {
+        (lo.x, hi.x) = (u0, u1);
+    }
+    if periodic.1 {
+        (lo.y, hi.y) = (v0, v1);
+    }
+    let (eu, ev) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
+    let grown = lo.x < u0 - eu || hi.x > u1 + eu || lo.y < v0 - ev || hi.y > v1 + ev;
+    let past = |side: f64, at: f64| side + (side - at);
+    let padded = (
+        Vec2::new(past(lo.x, u0).min(lo.x), past(lo.y, v0).min(lo.y)),
+        Vec2::new(past(hi.x, u1).max(hi.x), past(hi.y, v1).max(hi.y)),
+    );
+    grown.then_some(padded)
+}
+
+/// The plane's nodes that are vertices of the result: the surface passes through each exactly.
+fn sites(plane: &Plane) -> Vec<Vec2> {
+    plane
+        .nodes
+        .iter()
+        .zip(&plane.ids)
+        .filter(|(_, id)| id.is_some())
+        .map(|(q, _)| *q)
+        .collect()
 }
 
 fn sheet_over<'a>(
@@ -148,17 +218,7 @@ fn sheet_over<'a>(
     if !(hi.x > lo.x && hi.y > lo.y) {
         return Err(Error::Numerical("a face of a sweep spans nothing".into()));
     }
-    let sites: Vec<Vec2> = plane
-        .nodes
-        .iter()
-        .zip(&plane.ids)
-        .filter(|(_, id)| id.is_some())
-        .map(|(q, _)| *q)
-        .collect();
-    Ok(Sheet {
-        surface: fit::surface(map, lo, hi, ctx.size, care, &sites)?,
-        map,
-    })
+    sheet_holding(ctx, plane, map, care, (lo, hi))
 }
 
 /// The face `region` of `plane` makes on `sheet`, its outside the way `outward` points at the

@@ -67,11 +67,49 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
         ));
     }
     followed(s, open, thickness, wall, feature).or_else(|e| match e {
-        Error::Unsupported(_) if wall == Wall::Inward => {
+        Error::Unsupported(_) if wall == Wall::Inward && rounded_into(s, open) => {
             opened(s, open, thickness, feature).map_err(|_| e)
         }
         _ => Err(e),
     })
+}
+
+/// Whether [`opened`] builds the shell open at `open`: a wall runs into an opening tangentially,
+/// and every other wall beside one does too or meets it square, where the wall followed to the
+/// opening ends along the opening's normal as well. Two openings may only meet tangentially: cut
+/// straight out, each leaves the corner between them standing.
+fn rounded_into(s: &Brep, open: &[FaceId]) -> bool {
+    let outward = |f: FaceId, p: Point3| {
+        let sf = &s.face(f).surface;
+        let uv = measure::face_params(s, f, p);
+        let n = sf.normal(uv.x, uv.y);
+        if s.face(f).reversed { -n } else { n }
+    };
+    let mut tangent = false;
+    for e in s.edge_ids() {
+        let Some((f, g)) = edge_faces(s, e) else {
+            continue;
+        };
+        let x = s.edge(e);
+        let Some(c) = &x.curve else { continue };
+        if f == g || !(open.contains(&f) || open.contains(&g)) {
+            continue;
+        }
+        let walls = open.contains(&f) != open.contains(&g);
+        let normals = [0.25, 0.5, 0.75].map(|k| {
+            let p = c.eval(x.range.0 + (x.range.1 - x.range.0) * k);
+            (outward(f, p), outward(g, p))
+        });
+        if normals
+            .iter()
+            .all(|(n, m)| n.dot(*m) > 0.0 && n.cross(*m).norm() <= tol::TANGENT)
+        {
+            tangent |= walls;
+        } else if !walls || normals.iter().any(|(n, m)| n.dot(*m).abs() > tol::TANGENT) {
+            return false;
+        }
+    }
+    tangent
 }
 
 /// An inward shell open at faces its walls run into through rounds, which the walls leave as they

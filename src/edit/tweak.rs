@@ -1581,8 +1581,10 @@ fn move_faces_carried(
         }
     }
     // The seam of a surface of revolution keeps its meridian. Where only its own face and one other
-    // meet at its end, nothing else holds its two ends on one.
-    let mut meridians: HashMap<VertexId, Surface> = HashMap::default();
+    // meet at its end, nothing else holds its two ends on one: the end is settled in the meridian's
+    // plane, from the point of the moved surface with its old parameters. The plane holds the
+    // opposite meridian too, which a point settled on the two faces alone can be nearer.
+    let mut meridians: HashMap<VertexId, (Point3, Surface)> = HashMap::default();
     for e in b.edge_ids() {
         let Some(&[f, g]) = edge_faces.get(&e).map(Vec::as_slice) else {
             continue;
@@ -1601,7 +1603,7 @@ fn move_faces_carried(
             let uv = from.project(b.vertex(v).point);
             let (p, du, _) = to.d1(uv.x, uv.y);
             if let Ok(frame) = Frame::from_axis(p, du) {
-                meridians.insert(v, Surface::Plane(Plane { frame }));
+                meridians.insert(v, (p, Surface::Plane(Plane { frame })));
             }
         }
     }
@@ -1625,15 +1627,16 @@ fn move_faces_carried(
             .copied()
             .filter(|f| !moved.contains_key(f))
             .collect();
+        let on_meridian = || match (&on[..], meridians.get(&v)) {
+            ([f, g], Some((from, plane))) => settle(*from, &[f, g, plane]),
+            _ => None,
+        };
         let Some(q) = pinned
+            .or_else(on_meridian)
             .or_else(|| settle(p, &on))
             .or_else(|| meet_near(b, p, &on, &fixed))
         else {
             return unsupported("moving a corner whose faces' new surfaces do not meet near it");
-        };
-        let q = match (&on[..], meridians.get(&v)) {
-            ([f, g], Some(plane)) => settle(q, &[f, g, plane]).unwrap_or(q),
-            _ => q,
         };
         shifted[v.index()] = q.dist(p) > 0.0;
         verts.push(out.add_vertex(q));
@@ -1761,12 +1764,28 @@ fn move_faces_carried(
         let Some(mid) = settle(from, &on).or_else(|| meet_near(b, from, &on, &fixed)) else {
             return unsupported("moving an edge whose faces' new surfaces do not meet near it");
         };
-        // An arc whose faces moved together is an arc still, through its moved ends and middle.
-        // Where the faces are tangent along it (a round and the wall it runs into) their moved
-        // surfaces only touch there, and an intersection finds the curve too loosely to run between
-        // its vertices.
+        // How far each face moved along its outward normal, at the old edge's ends and middle: one
+        // distance where the faces moved together.
+        let alike = || {
+            let gaps: Vec<f64> = [x.range.0, mid_t, x.range.1]
+                .iter()
+                .flat_map(|&t| {
+                    let p = old.eval(t);
+                    faces.iter().map(move |&f| {
+                        let gap = crate::boolean::csi::signed_distance(surface_of(f), p);
+                        if b.face(f).reversed { gap } else { -gap }
+                    })
+                })
+                .collect();
+            gaps.iter().all(|g| (g - gaps[0]).abs() <= tol::LINEAR)
+        };
+        // An arc whose faces moved by one distance is an arc still, through its moved ends and
+        // middle. Where the faces are tangent along it (a round and the wall it runs into) their
+        // moved surfaces only touch there, and an intersection finds the curve too loosely to run
+        // between its vertices.
         if matches!(old, Curve::Circle(_))
             && x.start != x.end
+            && alike()
             && let Some(circle) = circle_through(a, mid, z)
         {
             let c = Curve::Circle(circle);

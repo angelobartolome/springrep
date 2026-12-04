@@ -491,6 +491,103 @@ fn a_shell_opens_at_a_face_its_walls_run_into_through_rounds() {
 }
 
 #[test]
+fn a_shell_opens_at_a_curved_face_its_walls_run_into_through_rounds() {
+    // A bar 16 wide and 20 long, its top the cylinder of radius 12 about the middle of its base,
+    // run into the sides through rounds of radius 2 about (±6, 8). The opening is cut out to the
+    // top itself, cylinder on cylinder.
+    let (r, round, length, t) = (12.0, 2.0, 20.0, 0.5);
+    let lean = f64::atan2(6.0, 8.0);
+    let turn = FRAC_PI_2 - lean;
+    let line = |a: (f64, f64), b: (f64, f64), n: &str| {
+        NamedSegment::new(
+            Segment::Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            },
+            n,
+        )
+    };
+    let arc = |c: (f64, f64), radius: f64, start: f64, sweep: f64, n: &str| {
+        NamedSegment::new(
+            Segment::Arc {
+                center: Vec2::new(c.0, c.1),
+                radius,
+                start,
+                sweep,
+            },
+            n,
+        )
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line((-8.0, 0.0), (8.0, 0.0), "base"),
+                line((8.0, 0.0), (8.0, 8.0), "right"),
+                arc((6.0, 8.0), round, 0.0, turn, "right_round"),
+                arc((0.0, 0.0), r, turn, 2.0 * lean, "top"),
+                arc((-6.0, 8.0), round, FRAC_PI_2 + lean, turn, "left_round"),
+                line((-8.0, 8.0), (-8.0, 0.0), "left"),
+            ],
+        }],
+    };
+    let b = extrude(&outline, &up(0.0), length, "bar").unwrap();
+    // The section moved d in: the top's sector, the two rounds' sectors, the trapezoids under
+    // them, less the strip the base moves over.
+    let section = |d: f64| {
+        lean * (r - d).powi(2) + turn * (round - d).powi(2) + 2.0 * (40.0 - 8.0 * d)
+            - 2.0 * d * (8.0 - d)
+    };
+    assert!((measure::volume(&b) - section(0.0) * length).abs() < 1e-6);
+    let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
+    let shell = edit::shell(&b, &open, t, Wall::Inward, "wall").unwrap();
+    assert!(check::check(&shell).is_empty());
+    let mouth = lean * (r * r - (r - t).powi(2));
+    let want = section(0.0) * length - (section(t) + mouth) * (length - 2.0 * t);
+    assert!(
+        (measure::volume(&shell) - want).abs() < 1e-5,
+        "{} vs {want}",
+        measure::volume(&shell)
+    );
+}
+
+#[test]
+fn a_shell_open_where_a_leaning_wall_meets_the_opening_sharp_is_not_cut_square() {
+    // A bar whose right side runs into the top through a round, and whose left side leans in to
+    // meet the top at a sharp edge. A wall cut straight out from the moved top would not follow the
+    // leaning side to the opening.
+    let line = |a: (f64, f64), b: (f64, f64), n: &str| {
+        NamedSegment::new(
+            Segment::Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            },
+            n,
+        )
+    };
+    let round = Segment::Arc {
+        center: Vec2::new(6.0, 8.0),
+        radius: 2.0,
+        start: 0.0,
+        sweep: FRAC_PI_2,
+    };
+    let outline = Profile {
+        loops: vec![ProfileLoop {
+            segments: vec![
+                line((-8.0, 0.0), (8.0, 0.0), "base"),
+                line((8.0, 0.0), (8.0, 8.0), "right"),
+                NamedSegment::new(round, "round"),
+                line((6.0, 10.0), (-5.0, 10.0), "top"),
+                line((-5.0, 10.0), (-8.0, 0.0), "left"),
+            ],
+        }],
+    };
+    let b = extrude(&outline, &up(0.0), 20.0, "bar").unwrap();
+    let open: Vec<_> = picked(&b, &["bar.top"]).into_iter().collect();
+    let shell = edit::shell(&b, &open, 0.5, Wall::Inward, "wall");
+    assert!(matches!(shell, Err(springrep::Error::Unsupported(_))));
+}
+
+#[test]
 fn a_shell_moves_a_hole_through_a_sloping_face() {
     // A block whose top slopes from z = 10 at x = −10 to z = 6 at x = 10, with an upright Ø4 hole.
     // The hole's seam, on its +y side, ends on the slope, where only the slope and the hole itself

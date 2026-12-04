@@ -16,6 +16,7 @@ use crate::{
     measure,
     pick::{concave_edges, convex_edges},
     profile::{NamedSegment, Profile, ProfileLoop, Segment},
+    sheet,
     sweep::revolve,
     tol,
     topo::{Brep, EdgeId, FaceId, FaceName},
@@ -65,6 +66,48 @@ pub fn shell(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &st
             "a shell's wall must be thicker than the tolerance".into(),
         ));
     }
+    followed(s, open, thickness, wall, feature).or_else(|e| match e {
+        Error::Unsupported(_) if wall == Wall::Inward => {
+            opened(s, open, thickness, feature).map_err(|_| e)
+        }
+        _ => Err(e),
+    })
+}
+
+/// An inward shell open at faces its walls run into through rounds, which the walls leave as they
+/// move: every face is moved in, the open ones too, so the faces that were tangent still are, and
+/// each opening is cut straight out from where it moved to. The wall ends there along its own
+/// normal.
+fn opened(s: &Brep, open: &[FaceId], t: f64, feature: &str) -> Result<Brep> {
+    let by: HashMap<FaceId, f64> = s.face_ids().map(|f| (f, -t)).collect();
+    let (cavity, _, kept) = tweak::offset_faces_traced(&Ctx::NONE, s, &by)?;
+    if !kept {
+        return Err(Error::Unsupported(
+            "a shell open at a face that closes as the walls move".into(),
+        ));
+    }
+    let mut tools = vec![cavity];
+    for &f in open {
+        let face = sheet::from_faces(&tools[0], &[f])?;
+        tools.push(sheet::thicken(
+            &face,
+            t,
+            0.0,
+            sheet::Corners::Sharp,
+            feature,
+        )?);
+    }
+    let inner = FaceName::new(feature, FaceName::INNER);
+    for b in &mut tools {
+        for f in b.face_ids().collect::<Vec<_>>() {
+            b.set_face_names(f, std::iter::once(inner.clone()).collect());
+        }
+    }
+    boolean::difference_all(s, &tools.iter().collect::<Vec<_>>())
+}
+
+/// [`shell`] with each wall followed to where the faces beside it move.
+fn followed(s: &Brep, open: &[FaceId], thickness: f64, wall: Wall, feature: &str) -> Result<Brep> {
     let inner = FaceName::new(feature, FaceName::INNER);
     // Every face moved `by` along its outward normal, the open ones `open_by`.
     // A wall that closes beside an edge turned the other way leaves no corner to meet sharp: the
